@@ -34,12 +34,35 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
         extern "C" { fn nmount(iov: *mut libc::iovec, niov: libc::c_uint, flags: libc::c_int) -> libc::c_int; }
         nmount(iov.as_mut_ptr(), n as libc::c_uint, 0)
     }
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(target_os = "netbsd")]
+    {
+        // NetBSD's mount(2) is __mount50(type, dir, flags, data, data_len) — 5 arguments. The
+        // data argument is only for ffs/mfs options; tmpfs takes none (NULL, 0).
+        extern "C" {
+            #[link_name = "__mount50"]
+            fn mount50(_type: *const libc::c_char, dir: *const libc::c_char, flags: libc::c_int,
+                       data: *const libc::c_void, data_len: libc::size_t) -> libc::c_int;
+        }
+        let _ = c_s;
+        if fstype == "tmpfs" {
+            // NetBSD's tmpfs __mount50() must be given a struct tmpfs_args with version=1;
+            // NULL/empty data returns EINVAL. 40 bytes covers version..root_mode.
+            #[repr(C)] struct TmpfsArgs {
+                version: libc::c_int, nodes_max: libc::c_int, size_max: u64,
+                root_uid: u32, root_gid: u32, root_mode: u32, pad: u32,
+            }
+            let mut a = TmpfsArgs { version: 1, nodes_max: 0, size_max: 0,
+                                    root_uid: 0, root_gid: 0, root_mode: 0o1777, pad: 0 };
+            return mount50(c_f.as_ptr(), c_t.as_ptr(), 0,
+                           &mut a as *mut TmpfsArgs as *mut libc::c_void, 40);
+        }
+        mount50(c_f.as_ptr(), c_t.as_ptr(), 0, std::ptr::null(), 0)
+    }
+    #[cfg(not(any(target_os = "freebsd", target_os = "netbsd")))]
     {
         extern "C" {
             fn mount(_type: *const libc::c_char, dir: *const libc::c_char, flags: libc::c_int, data: *const libc::c_void) -> libc::c_int;
         }
-        // tmpfs/mfs take no mount data on NetBSD/OpenBSD; passing a non-null pointer gives EINVAL
         let data: *const libc::c_void = if fstype == "tmpfs" || fstype == "mfs" { std::ptr::null() }
                                         else { c_s.as_ptr() as *const libc::c_void };
         mount(c_f.as_ptr(), c_t.as_ptr(), 0, data)
