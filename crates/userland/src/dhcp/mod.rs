@@ -171,9 +171,87 @@ pub fn detect_iface() -> Option<String> {
     None
 }
 
+/// Bring an interface up and (optionally) assign an IPv4 address via raw ioctls (no `ip` helper).
+#[cfg(target_os = "linux")]
+pub fn linux_iface_setup(iface: &str, ip: Option<(Ipv4Addr, Ipv4Addr)>) -> io::Result<()> {
+    // socket(AF_INET, SOCK_DGRAM, 0) for SIOCSIFADDR / SIOCSIFNETMASK / SIOCSIFFLAGS
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if fd < 0 { return Err(io::Error::last_os_error()) }
+    #[repr(C)] struct Ifreq { name: [u8; 16], addr: libc::sockaddr, _pad: [u8; 8] }
+    let mut ifr: Ifreq = unsafe { std::mem::zeroed() };
+    ifr.name[..iface.len().min(15)].copy_from_slice(&iface.as_bytes()[..iface.len().min(15)]);
+    const SIOCGIFFLAGS: u64 = 0x8913;
+    const SIOCSIFFLAGS: u64 = 0x8914;
+    let mut r = unsafe { libc::ioctl(fd, SIOCGIFFLAGS as _, &mut ifr) };
+    if r != 0 { let e = io::Error::last_os_error(); unsafe { libc::close(fd) }; return Err(e) }
+    let mut flags = unsafe { *(&ifr.addr as *const libc::sockaddr as *const libc::c_short) };
+    flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+    unsafe { *(&mut ifr.addr as *mut libc::sockaddr as *mut libc::c_short) = flags; }
+    r = unsafe { libc::ioctl(fd, SIOCSIFFLAGS as _, &ifr) };
+    if r != 0 { let e = io::Error::last_os_error(); unsafe { libc::close(fd) }; return Err(e) }
+    if let Some((addr, mask)) = ip {
+        const SIOCSIFADDR: u64 = 0x8916;
+        const SIOCSIFNETMASK: u64 = 0x891c;
+        const SIOCSIFBRDADDR: u64 = 0x891a;
+        const ARPHRD_INFINIBAND_UNUSED: u16 = 0;
+        let _ = ARPHRD_INFINIBAND_UNUSED;
+        for (req, val) in [(SIOCSIFADDR, addr), (SIOCSIFNETMASK, mask),
+                           (SIOCSIFBRDADDR, Ipv4Addr::from(u32::from(addr) | !u32::from(mask)))] {
+            let mut ifr2: Ifreq = unsafe { std::mem::zeroed() };
+            ifr2.name[..iface.len().min(15)].copy_from_slice(&iface.as_bytes()[..iface.len().min(15)]);
+            let sin = &mut ifr2.addr as *mut libc::sockaddr as *mut libc::sockaddr_in;
+            unsafe {
+                (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
+                (*sin).sin_addr.s_addr = u32::from_ne_bytes(val.octets());
+            }
+            if unsafe { libc::ioctl(fd, req as _, &ifr2) } != 0 {
+                let e = io::Error::last_os_error(); unsafe { libc::close(fd) }; return Err(e)
+            }
+        }
+    }
+    unsafe { libc::close(fd) };
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_add_default_route(iface: &str, gw: Ipv4Addr) -> io::Result<()> {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if fd < 0 { return Err(io::Error::last_os_error()) }
+    #[repr(C)] struct Rtentry {
+        rt_pad1: libc::c_ulong,
+        rt_dst: libc::sockaddr,
+        rt_gateway: libc::sockaddr,
+        rt_genmask: libc::sockaddr,
+        rt_flags: libc::c_ushort,
+        rt_pad2: libc::c_short,
+        rt_pad3: libc::c_ulong,
+        rt_pad4: *mut (),
+        rt_tos: libc::c_uchar,
+        rt_class: libc::c_uchar,
+        rt_pad5: [libc::c_short; 3],
+        rt_dev: *mut libc::c_char,
+    }
+    let mut rt: Rtentry = unsafe { std::mem::zeroed() };
+    rt.rt_genmask = unsafe { std::mem::zeroed() };
+    let sin = &mut rt.rt_gateway as *mut libc::sockaddr as *mut libc::sockaddr_in;
+    unsafe {
+        (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
+        (*sin).sin_addr.s_addr = u32::from_ne_bytes(gw.octets());
+        rt.rt_flags = (libc::RTF_UP | libc::RTF_GATEWAY) as libc::c_ushort;
+    }
+    let cdev = std::ffi::CString::new(iface).unwrap_or_default();
+    rt.rt_dev = cdev.as_ptr() as *mut libc::c_char;
+    const SIOCADDRT: u64 = 0x890B;
+    let r = unsafe { libc::ioctl(fd, SIOCADDRT as _, &rt) };
+    let e = if r != 0 { Some(io::Error::last_os_error()) } else { None };
+    unsafe { libc::close(fd) };
+    match e { Some(err) => Err(err), None => Ok(()) }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
     use std::os::unix::io::AsRawFd;
+    let _ = linux_iface_setup(iface, None);
     let sock = UdpSocket::bind("0.0.0.0:68")?;
     let fd = sock.as_raw_fd();
     let one: libc::c_int = 1;
@@ -367,12 +445,8 @@ pub fn acquire(use_native_fallback: bool) -> Option<(String, Lease)> {
 pub fn apply(iface: &str, lease: &Lease) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("ip").args(["link", "set", iface, "up"]).status();
-        let cidr = format!("{}/{}", lease.ip, prefix(lease.mask));
-        let _ = std::process::Command::new("ip").args(["addr", "replace", &cidr, "dev", iface]).status();
-        if let Some(r) = lease.router {
-            let _ = std::process::Command::new("ip").args(["route", "replace", "default", "via", &r.to_string(), "dev", iface]).status();
-        }
+        let _ = linux_iface_setup(iface, Some((lease.ip, lease.mask)));
+        if let Some(r) = lease.router { let _ = linux_add_default_route(iface, r); }
     }
     #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
     {

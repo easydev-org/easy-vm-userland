@@ -112,12 +112,18 @@ pub fn run_pid1() -> i32 {
     // network: self-written DHCP client first, native fallback second (unless disabled)
     let use_fallback = std::env::var("FILEOS_DHCP_NO_NATIVE").ok().as_deref() != Some("1");
     let mut ip = crate::dhcp::run(use_fallback);
-    if ip.is_none() && cfg!(target_os = "linux") {
-        // static slirp default so the agent can always dial out even if DHCP failed
-        let _ = std::process::Command::new("ip").args(["link", "set", "eth0", "up"]).status();
-        let _ = std::process::Command::new("ip").args(["addr", "replace", "10.0.2.15/24", "dev", "eth0"]).status();
-        let _ = std::process::Command::new("ip").args(["route", "replace", "default", "via", "10.0.2.2"]).status();
-        ip = Some("10.0.2.15".into());
+    #[cfg(target_os = "linux")]
+    if ip.is_none() {
+        // static slirp default so the agent can always dial out even if DHCP failed; done with
+        // raw ioctls so the scratch rootfs needs no `ip`/`ifconfig` helper.
+        let iface = crate::dhcp::detect_iface().unwrap_or_else(|| "eth0".to_string());
+        let addr = std::net::Ipv4Addr::new(10, 0, 2, 15);
+        let mask = std::net::Ipv4Addr::new(255, 255, 255, 0);
+        if crate::dhcp::linux_iface_setup(&iface, Some((addr, mask))).is_ok() {
+            let _ = crate::dhcp::linux_add_default_route(&iface, std::net::Ipv4Addr::new(10, 0, 2, 2));
+            let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
+            ip = Some("10.0.2.15".into());
+        }
     }
     log(&format!("network ip={:?}", ip));
     start_shell_if_requested();
