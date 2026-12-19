@@ -69,6 +69,7 @@ jobs:
         id: build
         env:
           OSNAME: ${{ matrix.os }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -eu
           # Cross-build linux directly; for the other OSes download the artifact built by
@@ -101,8 +102,6 @@ jobs:
               ;;
           esac
           file "userland-$OSNAME-amd64"
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Install test deps + easyfsmod harness
         run: |
