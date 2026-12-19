@@ -39,7 +39,10 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
         extern "C" {
             fn mount(_type: *const libc::c_char, dir: *const libc::c_char, flags: libc::c_int, data: *const libc::c_void) -> libc::c_int;
         }
-        mount(c_f.as_ptr(), c_t.as_ptr(), 0, c_s.as_ptr() as *const libc::c_void)
+        // tmpfs/mfs take no mount data on NetBSD/OpenBSD; passing a non-null pointer gives EINVAL
+        let data: *const libc::c_void = if fstype == "tmpfs" || fstype == "mfs" { std::ptr::null() }
+                                        else { c_s.as_ptr() as *const libc::c_void };
+        mount(c_f.as_ptr(), c_t.as_ptr(), 0, data)
     }
 }
 
