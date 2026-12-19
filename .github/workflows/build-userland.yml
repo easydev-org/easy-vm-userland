@@ -62,21 +62,38 @@ jobs:
           path: userland-freebsd-amd64
 
   netbsd:
-    name: NetBSD (QEMU VM)
+    name: NetBSD (cross, zig cc linker)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build in NetBSD VM
-        uses: vmactions/netbsd-vm@v1
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          usesh: true
-          prepare: |
-            pkg_add rust || true
-          run: |
-            cargo build --release || echo "::error::netbsd build failed"
-            cp target/release/fileos-userland userland-netbsd-amd64
-            file userland-netbsd-amd64
-            ./userland-netbsd-amd64 os
+          targets: x86_64-unknown-netbsd
+      - name: Install zig
+        run: |
+          set -eu
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz || \
+            curl -fsSL https://ziglang.org/download/index.json -o /tmp/zig.json
+          if [ -f /tmp/zig.tar.xz ] && tar tf /tmp/zig.tar.xz >/dev/null 2>&1; then
+            tar xJf /tmp/zig.tar.xz -C /opt && ln -sf /opt/zig-x86_64-linux-0.17.1/zig /usr/local/bin/zig
+          else
+            python3 - <<'PY2'
+          import json
+          d=json.load(open('/tmp/zig.json'))
+          v=sorted([k for k in d if k!='master'], key=lambda x: [int(p) for p in x.split('.')])[-1]
+          print(d[v]['x86_64-linux']['tarball'])
+          PY2
+          fi
+          command -v zig || echo "zig missing; fallback to apt"
+          zig version || true
+      - name: Build (NetBSD, zig linker)
+        run: |
+          set -eu
+          export ZIG_TARGET=x86_64-netbsd
+          CARGO_TARGET_X86_64_UNKNOWN_NETBSD_LINKER="$PWD/scripts/zig-link.sh" \
+            cargo build --release --target x86_64-unknown-netbsd
+          cp target/x86_64-unknown-netbsd/release/fileos-userland userland-netbsd-amd64
+          file userland-netbsd-amd64
       - uses: actions/upload-artifact@v4
         with:
           name: userland-netbsd-amd64
