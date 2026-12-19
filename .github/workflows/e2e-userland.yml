@@ -105,8 +105,9 @@ jobs:
           usesh: true
           prepare: pkg_add rust || true
           run: |
-            # link libc++abi statically: the trimmed FileOS OpenBSD disk has no libc++abi.so.9.0
-            RUSTFLAGS="-C link-arg=/usr/lib/libc++abi.a" cargo build --release
+            # link libc++abi statically: the trimmed FileOS OpenBSD disk has no libc++abi.so.9.0.
+            # Place the static archive BEFORE rustc's implicit -lc++abi (--as-needed then drops it).
+            RUSTFLAGS="-C link-arg=-Wl,-Bstatic -C link-arg=-lc++abi -C link-arg=-Wl,-Bdynamic" cargo build --release
             cp target/release/fileos-userland userland-openbsd-amd64
             readelf -d userland-openbsd-amd64 | grep NEEDED || true
             ./userland-openbsd-amd64 os
