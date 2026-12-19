@@ -613,6 +613,23 @@ impl Shell {
                 self.vars.insert(name, line.trim_end_matches('\n').to_string());
                 Some(0)
             }
+            "command" => {
+                if words.get(1).map(|w| w == "-v" || w == "-V").unwrap_or(false) {
+                    if let Some(name) = words.get(2) {
+                        if resolve(name).is_some() || crate::applets::list().contains(&name.as_str()) {
+                            println!("{}", name);
+                            return Some(0);
+                        }
+                        return Some(1);
+                    }
+                    return Some(1);
+                }
+                if words.len() > 1 {
+                    let st = self.spawn_one(&words[1..], &[]);
+                    return Some(st);
+                }
+                Some(0)
+            }
             "umask" => Some(0),
             "let" => Some(0),
             "kill" => Some(crate::applets::run("kill", &words[1..])),
