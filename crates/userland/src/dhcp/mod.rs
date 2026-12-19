@@ -183,7 +183,7 @@ fn iface_from_getifaddrs() -> Option<String> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 { return None }
     let mut p = list;
-    let mut found: Option<String> = None;
+    let mut best: Option<String> = None;
     unsafe {
         while !p.is_null() {
             let ifa = &*p;
@@ -193,22 +193,23 @@ fn iface_from_getifaddrs() -> Option<String> {
                 let flags = ifa.ifa_flags as u64;
                 let up = flags & (libc::IFF_UP as u64) != 0;
                 let loopback = flags & (libc::IFF_LOOPBACK as u64) != 0;
-                // has an AF_LINK or AF_INET address?
                 let mut has_addr = false;
                 if !ifa.ifa_addr.is_null() {
                     let fam = (*(ifa.ifa_addr as *const libc::sockaddr)).sa_family as i32;
                     has_addr = fam == libc::AF_INET || fam == libc::AF_LINK;
                 }
-                if up && !loopback && has_addr {
-                    found = Some(name.clone());
-                    break;
+                if !loopback && has_addr {
+                    // prefer an interface that is already UP, but accept a down one too: our
+                    // bsd_iface_setup() brings it up before assigning the address.
+                    if up { best = Some(name); break; }
+                    if best.is_none() { best = Some(name); }
                 }
             }
             p = ifa.ifa_next;
         }
         libc::freeifaddrs(list);
     }
-    found
+    best
 }
 
 /// Bring an interface up and (optionally) assign an IPv4 address via raw ioctls (no `ip` helper).
