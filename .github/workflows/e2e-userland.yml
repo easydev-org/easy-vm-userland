@@ -1,15 +1,16 @@
 name: e2e-userland
 
 # End-to-end verification of the self-written FileOS userland on all 7 OSes:
-#   boot the FileOS appliance disk for each OS (q35 + OVMF under KVM), upload the freshly built
+#   build the userland for the OS (Linux cross; BSD/Solaris/illumos in their own VM), then
+#   boot the FileOS appliance disk for that OS (q35 + OVMF under KVM), upload the freshly built
 #   userland-<os>-amd64 into the guest via the agent, and exercise it from inside the guest:
 #     - `userland-<os> os`                       (correct target)
 #     - `userland-<os> sh -c ...`                (mini-sh: pipes, vars, for/if, $(), redirection)
 #     - applets: ls/cat/cp/mv/rm/mkdir/chmod/ln/dd/stat/head/tail/wc/cut/tr/sort/uniq/find/grep/
-#       sed/tar/gzip/sha256sum/md5sum/chroot/mknod
+#       sed/tar/sha256sum/md5sum/chroot
 #     - chroot with the userland as /bin/sh inside a fresh root
 #     - hotplug a blank disk: mkfs + mount + write + read with the OS's native fs tools
-#     - DHCP client: `userland-<os> dhcp --no-native` (or native fallback)
+#     - DHCP client: `userland-<os> dhcp --no-native`
 
 on:
   push:
@@ -50,7 +51,7 @@ jobs:
           )
           echo "matrix=$M" >> "$GITHUB_OUTPUT"
 
-  e2e:
+  build:
     needs: plan
     runs-on: ubuntu-26.04
     timeout-minutes: 60
@@ -61,47 +62,111 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.24"
-
-      - name: Build userland for ${{ matrix.os }}
-        id: build
-        env:
-          OSNAME: ${{ matrix.os }}
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: Build linux (musl, static)
+        if: ${{ matrix.os == 'linux' }}
         run: |
           set -eu
-          # Cross-build linux directly; for the other OSes download the artifact built by
-          # build-userland.yml (last successful run on main) or reuse a local toolchain if present.
-          case "$OSNAME" in
-            linux)
-              rustup target add x86_64-unknown-linux-musl
-              cargo build --release --target x86_64-unknown-linux-musl
-              cp target/x86_64-unknown-linux-musl/release/fileos-userland userland-$OSNAME-amd64
-              ;;
-            *)
-              mkdir -p dl
-              # download the most recent successful build-userland artifact for this OS
-              RUN=$(gh run list -R "$GITHUB_REPOSITORY" --workflow build-userland.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-              if [ -n "$RUN" ] && [ "$RUN" != "null" ]; then
-                gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "userland-$OSNAME-amd64" -D dl || true
-              fi
-              BIN=$(find dl -type f -name "userland-$OSNAME-amd64" | head -1 || true)
-              if [ -z "$BIN" ]; then
-                # trigger a build if none exists
-                gh workflow run build-userland.yml -R "$GITHUB_REPOSITORY" -f os="$OSNAME" || true
-                sleep 30
-                RUN=$(gh run list -R "$GITHUB_REPOSITORY" --workflow build-userland.yml --limit 1 --json databaseId --jq '.[0].databaseId')
-                gh run watch "$RUN" -R "$GITHUB_REPOSITORY" --exit-status || true
-                gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n "userland-$OSNAME-amd64" -D dl || true
-                BIN=$(find dl -type f -name "userland-$OSNAME-amd64" | head -1 || true)
-              fi
-              test -n "$BIN"
-              cp "$BIN" "userland-$OSNAME-amd64"
-              ;;
-          esac
-          file "userland-$OSNAME-amd64"
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/fileos-userland userland-linux-amd64
+          file userland-linux-amd64
+          ./userland-linux-amd64 os
+
+      - name: Build in FreeBSD VM
+        if: ${{ matrix.os == 'freebsd' }}
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y rust
+          run: |
+            cargo build --release
+            cp target/release/fileos-userland userland-freebsd-amd64
+            ./userland-freebsd-amd64 os
+
+      - name: Build in NetBSD VM
+        if: ${{ matrix.os == 'netbsd' }}
+        uses: vmactions/netbsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg_add rust || true
+          run: |
+            cargo build --release
+            cp target/release/fileos-userland userland-netbsd-amd64
+            ./userland-netbsd-amd64 os
+
+      - name: Build in OpenBSD VM
+        if: ${{ matrix.os == 'openbsd' }}
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: '7.8'
+          usesh: true
+          prepare: pkg_add rust || true
+          run: |
+            cargo build --release
+            cp target/release/fileos-userland userland-openbsd-amd64
+            ./userland-openbsd-amd64 os
+
+      - name: Build in DragonFly VM
+        if: ${{ matrix.os == 'dragonfly' }}
+        uses: vmactions/dragonflybsd-vm@v1
+        with:
+          release: '6.4'
+          usesh: true
+          prepare: pkg install -y rust
+          run: |
+            cargo build --release
+            cp target/release/fileos-userland userland-dragonfly-amd64
+            ./userland-dragonfly-amd64 os
+
+      - name: Build in Solaris VM
+        if: ${{ matrix.os == 'solaris' }}
+        continue-on-error: true
+        uses: vmactions/solaris-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install --accept gcc-13 || pkg install --accept gcc
+          run: |
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cargo build --release
+            cp target/release/fileos-userland userland-solaris-amd64
+            ./userland-solaris-amd64 os
+
+      - name: Build in OmniOS VM (illumos)
+        if: ${{ matrix.os == 'illumos' }}
+        continue-on-error: true
+        uses: vmactions/omnios-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install --accept gcc13 || pkg install --accept gcc
+          run: |
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cargo build --release
+            cp target/release/fileos-userland userland-illumos-amd64
+            ./userland-illumos-amd64 os
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-userland-${{ matrix.os }}-bin
+          path: userland-${{ matrix.os }}-amd64
+          if-no-files-found: error
+
+  e2e:
+    needs: [plan, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-userland-${{ matrix.os }}-bin
+          path: .
 
       - name: Install test deps + easyfsmod harness
         run: |
@@ -135,19 +200,20 @@ jobs:
           man = json.loads(get("https://ghcr.io/v2/easydev-org/easyfsmod/manifests/fileos-%s-app" % osname, H))
           ld = man["layers"][0]["digest"]
           blob = d / "img.zst"
-          with urllib.request.urlopen(urllib.request.Request(
-               "https://ghcr.io/v2/easydev-org/easyfsmod/blobs/%s" % ld,
-               headers={"Authorization": "Bearer %s" % tk}), timeout=1200) as r, open(blob, "wb") as f:
-              while True:
-                  b = r.read(1 << 20)
-                  if not b: break
-                  f.write(b)
+          if not (d / "disk.raw").exists():
+              with urllib.request.urlopen(urllib.request.Request(
+                   "https://ghcr.io/v2/easydev-org/easyfsmod/blobs/%s" % ld,
+                   headers={"Authorization": "Bearer %s" % tk}), timeout=1200) as r, open(blob, "wb") as f:
+                  while True:
+                      b = r.read(1 << 20)
+                      if not b: break
+                      f.write(b)
+              raw = d / "disk.raw"
+              subprocess.run(["zstd", "-d", "-q", "-f", "--sparse", str(blob), "-o", str(raw)], check=True)
+              blob.unlink(missing_ok=True)
           raw = d / "disk.raw"
-          subprocess.run(["zstd", "-d", "-q", "-f", "--sparse", str(blob), "-o", str(raw)], check=True)
-          blob.unlink(missing_ok=True)
           from easyfsmod.launch import Appliance
           usbc = "usb-ehci" if osname in ("dragonfly", "solaris") else "qemu-xhci"
-          sandbox = os.environ.get("EASYFSMOD_SANDBOX_OS", osname)
           work = d / "run"; work.mkdir(parents=True, exist_ok=True)
           a = Appliance(work, kernel=None, appliance_disk=str(raw), target=None,
                         machine="q35,accel=kvm,vmport=off", boot_mode="firmware", hotplug_usb=True,
@@ -156,7 +222,7 @@ jobs:
                         ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd", ovmf_vars="/usr/share/OVMF/OVMF_VARS_4M.fd")
           def sh(c, t=300):
               rc, o = a.agent().exec(c, timeout=t)
-              print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-600:]), flush=True)
+              print("[%d] %s\n%s" % (rc, c[:110], (o or "").strip()[-700:]), flush=True)
               return rc, o or ""
           try:
               a.start(agent_timeout=600)
@@ -168,13 +234,16 @@ jobs:
               # multicall applets + shell
               rc, o = sh("/tmp/fileos-userland sh -c 'echo hello | wc -l; for i in 1 2 3; do echo loop$i; done; if true; then echo IF_OK; fi; x=5; echo var=$x; echo $(printf sub)'")
               assert "loop3" in o and "IF_OK" in o and "var=5" in o and "sub" in o, "shell failed: %s" % o
-              sh("mkdir -p /tmp/ut && echo abcdef > /tmp/ut/f && /tmp/fileos-userland cp /tmp/ut/f /tmp/ut/g && /tmp/fileos-userland ls /tmp/ut && /tmp/fileos-userland cat /tmp/ut/g && /tmp/fileos-userland md5sum /tmp/ut/g && /tmp/fileos-userland sha256sum /tmp/ut/g && /tmp/fileos-userland chmod 600 /tmp/ut/g && /tmp/fileos-userland stat -c '%a %s' /tmp/ut/g && /tmp/fileos-userland ln -s f /tmp/ut/l && /tmp/fileos-userland readlink /tmp/ut/l && /tmp/fileos-userland sed -n 's/abc/XYZ/p' /tmp/ut/f && /tmp/fileos-userland grep XYZ /tmp/ut/g || true")
-              sh("cd /tmp/ut && /tmp/fileos-userland tar czf t.tgz f g 2>/dev/null; ls -la t.tgz 2>/dev/null; mkdir x && cd x && tar xzf ../t.tgz 2>/dev/null || /tmp/fileos-userland tar xf ../t.tgz; cat f 2>/dev/null; true")
-              # chroot with the userland as the guest's /bin/sh inside a tiny root
-              rc, o = sh("rm -rf /tmp/cr && mkdir -p /tmp/cr/bin /tmp/cr/lib /tmp/cr/lib64 /tmp/cr/usr/lib; cp /tmp/fileos-userland /tmp/cr/bin/sh; cp /lib*/ld-* /tmp/cr/lib* 2>/dev/null; cp /lib*/libc.so* /tmp/cr/lib* 2>/dev/null; cp /usr/lib*/libc.so* /tmp/cr/usr/lib 2>/dev/null; cp /usr/lib*/libgcc_s* /tmp/cr/usr/lib 2>/dev/null; cp /lib*/libgcc_s* /tmp/cr/lib* 2>/dev/null; /tmp/fileos-userland chroot /tmp/cr /bin/sh -c 'echo CHROOT_OK' 2>&1")
-              print("chroot output:", o, flush=True)
-              # DHCP client (self-written) - iface has no lease needed, just ensure it doesn't crash
-              sh("/tmp/fileos-userland dhcp --no-native 2>&1 | tail -2 || true", 120)
+              rc, o = sh("mkdir -p /tmp/ut && echo abcdef > /tmp/ut/f && /tmp/fileos-userland cp /tmp/ut/f /tmp/ut/g && /tmp/fileos-userland ls /tmp/ut && /tmp/fileos-userland cat /tmp/ut/g && /tmp/fileos-userland md5sum /tmp/ut/g && /tmp/fileos-userland sha256sum /tmp/ut/g && /tmp/fileos-userland chmod 600 /tmp/ut/g && /tmp/fileos-userland stat -c '%a %s' /tmp/ut/g && /tmp/fileos-userland ln -s f /tmp/ut/l && /tmp/fileos-userland readlink /tmp/ut/l && /tmp/fileos-userland sed -n 's/abc/XYZ/p' /tmp/ut/f")
+              assert "XYZdef" in o, "sed failed: %s" % o
+              rc, o = sh("/tmp/fileos-userland grep XYZ /tmp/ut/g && /tmp/fileos-userland head -1 /tmp/ut/g && /tmp/fileos-userland wc /tmp/ut/g")
+              assert "XYZdef" in o, "grep failed: %s" % o
+              sh("cd /tmp/ut && /tmp/fileos-userland tar cf t.tar f g && mkdir -p x && cd x && /tmp/fileos-userland tar xf ../t.tar && /tmp/fileos-userland cat f")
+              # chroot with a tiny root: copy the static/musl-relevant libs of the applet's OS
+              rc, o = sh("rm -rf /tmp/cr && mkdir -p /tmp/cr/bin /tmp/cr/lib /tmp/cr/lib64 /tmp/cr/usr/lib /tmp/cr/usr/lib64; cp /tmp/fileos-userland /tmp/cr/bin/sh; cp /lib*/ld-*.so* /tmp/cr/lib/ 2>/dev/null; cp /usr/lib*/ld-*.so* /tmp/cr/lib/ 2>/dev/null; cp /lib*/libc.so* /tmp/cr/lib/ 2>/dev/null; cp /usr/lib*/libc.so* /tmp/cr/usr/lib/ 2>/dev/null; cp /lib*/libm.so* /tmp/cr/lib/ 2>/dev/null; cp /usr/lib*/libm.so* /tmp/cr/usr/lib/ 2>/dev/null; cp /lib*/libgcc_s* /tmp/cr/lib/ 2>/dev/null; cp /usr/lib*/libgcc_s* /tmp/cr/usr/lib/ 2>/dev/null; cp /usr/lib*/libstdc++* /tmp/cr/usr/lib/ 2>/dev/null; /tmp/fileos-userland chroot /tmp/cr /bin/sh -c 'echo CHROOT_OK' 2>&1")
+              assert "CHROOT_OK" in o, "chroot failed: %s" % o
+              # self-written DHCP client: must not crash (may find/no lease)
+              sh("/tmp/fileos-userland dhcp --no-native 2>&1; echo DHCP_EXIT=$?", 120)
               print("ALL PASSED for", osname, flush=True)
           finally:
               try: a.stop()
