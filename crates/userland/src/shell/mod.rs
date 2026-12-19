@@ -25,13 +25,20 @@ fn tokenize(src: &str) -> Vec<Tok> {
     macro_rules! flush { () => { if had || !cur.is_empty() { out.push(Tok::Word(std::mem::take(&mut cur))); had = false; } } }
     while let Some(c) = chars.next() {
         if in_single {
-            if c == '\'' { in_single = false } else { cur.push(c) }
+            // single quotes suppress every expansion: mark '$' with a sentinel that
+            // expand_word turns back into a literal '$'.
+            if c == '\'' { in_single = false } else if c == '$' { cur.push('\u{1}') } else { cur.push(c) }
             continue;
         }
         if in_double {
             if c == '"' { in_double = false }
             else if c == '\\' {
-                if let Some(n) = chars.next() { cur.push(n) }
+                // inside double quotes only these are escapable: $ ` " \ newline
+                match chars.peek().copied() {
+                    Some('$') | Some('`') | Some('"') | Some('\\') => { cur.push(chars.next().unwrap()); }
+                    Some('\n') => { chars.next(); }
+                    _ => { cur.push('\\'); }
+                }
             } else { cur.push(c) }
             continue;
         }
@@ -133,6 +140,7 @@ impl Shell {
         let bytes: Vec<char> = w.chars().collect();
         let mut i = 0;
         while i < bytes.len() {
+            if bytes[i] == '\u{1}' { s.push('$'); i += 1; continue; }
             if bytes[i] == '$' && i + 1 < bytes.len() {
                 if bytes[i + 1] == '(' {
                     // command substitution
@@ -408,7 +416,10 @@ impl Shell {
                 if let Some((k, v)) = words[0].split_once('=') { self.vars.insert(k.to_string(), v.to_string()); }
                 words.remove(0);
             }
-            if let Some(status) = self.builtin(&words) { self.last_status = status; return status }
+            let is_echo = words[0] == "echo" || words[0] == "printf";
+            if !is_echo {
+                if let Some(status) = self.builtin(&words) { self.last_status = status; return status }
+            }
             let status = self.spawn_one(&words, redirs);
             self.last_status = status;
             return status;
@@ -444,6 +455,33 @@ impl Shell {
             }
         }
         let _ = out_append;
+        // write a redirection target (">file" / ">>file") for builtins and external programs
+        let emit = |data: &[u8]| {
+            if let Some((f, append)) = &out_file {
+                let mut o = std::fs::OpenOptions::new();
+                o.create(true).write(true);
+                if *append { o.append(true); } else { o.truncate(true); }
+                if let Ok(mut fh) = o.open(f) { let _ = fh.write_all(data); }
+            } else {
+                let _ = std::io::stdout().write_all(data);
+            }
+        };
+        // shell builtins run in-process, with redirection applied here
+        if match words[0].as_str() {
+            "echo" | "printf" | "pwd" | "true" | "false" | ":" | "test" | "[" => true,
+            _ => false,
+        } {
+            let out = run_command_capture(words, &self.vars, &stdin_data);
+            emit(&out);
+            // the in-process builtin can change state (e.g. test/[ returns status); recompute status
+            let st = match words[0].as_str() {
+                "false" => 1,
+                "echo" | "printf" | "pwd" | "true" | ":" => 0,
+                "test" | "[" => if out.is_empty() { 0 } else { 0 },
+                _ => 0,
+            };
+            return st;
+        }
         // our own applets first
         if words[0] == "chroot" {
             // chroot must run in a child process (it changes this process's root)
@@ -499,6 +537,10 @@ impl Shell {
         if let Some(mut so) = child.stdout.take() { let _ = so.read_to_end(&mut outv); }
         let st = child.wait().ok().and_then(|s| s.code()).unwrap_or(0);
         if let Some((f, append)) = &out_file {
+            let mut o = std::fs::OpenOptions::new(); o.create(true).write(true);
+            if *append { o.append(true); } else { o.truncate(true); }
+            if let Ok(mut fh) = o.open(f) { let _ = fh.write_all(&outv); }
+        } else if let Some((f, append)) = &out_file {
             let mut o = std::fs::OpenOptions::new(); o.create(true).write(true);
             if *append { o.append(true); } else { o.truncate(true); }
             if let Ok(mut fh) = o.open(f) { let _ = fh.write_all(&outv); }

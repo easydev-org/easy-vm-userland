@@ -676,11 +676,24 @@ fn app_tail(args: &[String]) -> i32 {
 }
 
 fn app_wc(args: &[String]) -> i32 {
-    let (_, data) = get_text(args);
+    let mut show_l = false; let mut show_w = false; let mut show_c = false; let mut files = Vec::new();
+    for a in args {
+        if a.starts_with('-') && a.len() > 1 {
+            for c in a[1..].chars() { match c { 'l' => show_l = true, 'w' => show_w = true, 'c' | 'm' => show_c = true, _ => {} } }
+        } else { files.push(a.clone()) }
+    }
+    let any = show_l || show_w || show_c;
+    if !any { show_l = true; show_w = true; show_c = true; }
+    let (_, data) = get_text(&files);
     let text = String::from_utf8_lossy(&data);
     let lines = text.lines().count();
     let words = text.split_whitespace().count();
-    println!("{} {} {}", lines, words, data.len());
+    let mut parts = Vec::new();
+    if show_l { parts.push(lines.to_string()); }
+    if show_w { parts.push(words.to_string()); }
+    if show_c { parts.push(data.len().to_string()); }
+    if files.len() == 1 { println!("{} {}", parts.join(" "), files[0]); }
+    else { println!("{}", parts.join(" ")); }
     0
 }
 
@@ -1045,12 +1058,21 @@ fn app_kill(args: &[String]) -> i32 {
 }
 
 fn app_ps(_args: &[String]) -> i32 {
-    // Minimal: list /proc (Linux) or /proc-like dirs is OS-specific; use ps(1) if present.
-    if let Ok(ps) = which("ps") {
-        let argv = vec![ps, "ax".to_string()];
-        if let Ok(c) = crate::os::fork_exec(&argv) { if c == 0 { return 0 } }
+    println!("{:>7} {:<8} {}", "PID", "TTY", "CMD");
+    let mut any = false;
+    if let Ok(rd) = fs::read_dir("/proc") {
+        let mut pids: Vec<u32> = rd.flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+            .collect();
+        pids.sort();
+        for pid in pids {
+            let comm = fs::read_to_string(format!("/proc/{}/comm", pid))
+                .map(|s| s.trim().to_string()).unwrap_or_else(|_| "?".into());
+            println!("{:>7} {:<8} {}", pid, "?", comm);
+            any = true;
+        }
     }
-    println!("PID TTY TIME CMD\n1 ? 00:00:00 init");
+    if !any { println!("      1 ?        init"); }
     0
 }
 
