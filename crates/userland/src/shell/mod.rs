@@ -66,10 +66,15 @@ fn tokenize(src: &str) -> Vec<Tok> {
                 else { out.push(Tok::Op("|".into())); }
             }
             '>' => {
-                // handle 2> when cur == "2"
+                // handle 2> / 2>> / 2>&1 when cur == "2"
                 if cur == "2" {
                     cur.clear(); had = false;
                     if chars.peek() == Some(&'>') { chars.next(); out.push(Tok::Op("2>>".into())); }
+                    else if chars.peek() == Some(&'&') {
+                        chars.next();
+                        while let Some(&d) = chars.peek() { if d.is_ascii_digit() { chars.next(); } else { break } }
+                        out.push(Tok::Op("2>&1".into()));
+                    }
                     else { out.push(Tok::Op("2>".into())); }
                 } else {
                     flush!();
@@ -281,6 +286,7 @@ impl Shell {
                     }
                 }
                 Tok::Op(o) if o == ">&" => { *pos += 1; if *pos < toks.len() { *pos += 1 } }
+                Tok::Op(o) if o == "2>&1" => { *pos += 1 }
                 Tok::Op(o) if o == "&" => { bg = true; *pos += 1; break }
                 _ => break,
             }
