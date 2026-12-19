@@ -75,7 +75,7 @@ fn make_root_writable() -> bool {
     mount_try("tmpfs", "/mnt", "tmpfs");
     let _ = std::fs::create_dir_all("/mnt/upper");
     let _ = std::fs::create_dir_all("/mnt/work");
-    let _ = std::fs::create_dir_all("/mnt/overlay/oldroot");
+    let _ = std::fs::create_dir_all("/mnt/overlay");
     let opts = std::ffi::CString::new("lowerdir=/,upperdir=/mnt/upper,workdir=/mnt/work").unwrap();
     let src = std::ffi::CString::new("overlay").unwrap();
     let fst = std::ffi::CString::new("overlay").unwrap();
@@ -84,6 +84,8 @@ fn make_root_writable() -> bool {
         log(&format!("overlay mount failed: {}", std::io::Error::last_os_error()));
         return false;
     }
+    // put_old must be an existing directory below new_root on the same filesystem
+    let _ = std::fs::create_dir_all("/mnt/overlay/oldroot");
     // pivot_root(new_root=/mnt/overlay, put_old=/mnt/overlay/oldroot)
     let newroot = std::ffi::CString::new("/mnt/overlay").unwrap();
     let putold = std::ffi::CString::new("/mnt/overlay/oldroot").unwrap();
