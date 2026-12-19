@@ -105,8 +105,10 @@ jobs:
           usesh: true
           prepare: pkg_add rust || true
           run: |
-            cargo build --release
+            # link libc++abi statically: the trimmed FileOS OpenBSD disk has no libc++abi.so.9.0
+            RUSTFLAGS="-C link-arg=/usr/lib/libc++abi.a" cargo build --release
             cp target/release/fileos-userland userland-openbsd-amd64
+            readelf -d userland-openbsd-amd64 | grep NEEDED || true
             ./userland-openbsd-amd64 os
 
       - name: Build in DragonFly VM
@@ -239,8 +241,8 @@ jobs:
               assert "loop3" in o and "IF_OK" in o and "var=5" in o and "sub" in o, "shell failed: %s" % o
               rc, o = sh("mkdir -p /tmp/ut && echo abcdef > /tmp/ut/f && /tmp/fileos-userland cp /tmp/ut/f /tmp/ut/g && /tmp/fileos-userland ls /tmp/ut && /tmp/fileos-userland cat /tmp/ut/g && /tmp/fileos-userland md5sum /tmp/ut/g && /tmp/fileos-userland sha256sum /tmp/ut/g && /tmp/fileos-userland chmod 600 /tmp/ut/g && /tmp/fileos-userland stat -c '%a %s' /tmp/ut/g && /tmp/fileos-userland ln -s f /tmp/ut/l && /tmp/fileos-userland readlink /tmp/ut/l && /tmp/fileos-userland sed -n 's/abc/XYZ/p' /tmp/ut/f")
               assert "XYZdef" in o, "sed failed: %s" % o
-              rc, o = sh("/tmp/fileos-userland grep XYZ /tmp/ut/g && /tmp/fileos-userland head -1 /tmp/ut/g && /tmp/fileos-userland wc /tmp/ut/g")
-              assert "XYZdef" in o, "grep failed: %s" % o
+              rc, o = sh("/tmp/fileos-userland grep abc /tmp/ut/g && /tmp/fileos-userland head -1 /tmp/ut/g && /tmp/fileos-userland wc /tmp/ut/g")
+              assert "abcdef" in o, "grep failed: %s" % o
               sh("cd /tmp/ut && /tmp/fileos-userland tar cf t.tar f g && mkdir -p x && cd x && /tmp/fileos-userland tar xf ../t.tar && /tmp/fileos-userland cat f")
               # chroot with a tiny root: copy the static/musl-relevant libs of the applet's OS
               rc, o = sh("rm -rf /tmp/cr && mkdir -p /tmp/cr/bin /tmp/cr/lib /tmp/cr/lib64 /tmp/cr/usr/lib /tmp/cr/usr/lib64; cp /tmp/fileos-userland /tmp/cr/bin/sh; cp /lib*/ld-*.so* /tmp/cr/lib/ 2>/dev/null; cp /usr/lib*/ld-*.so* /tmp/cr/lib/ 2>/dev/null; cp /lib*/libc.so* /tmp/cr/lib/ 2>/dev/null; cp /usr/lib*/libc.so* /tmp/cr/usr/lib/ 2>/dev/null; cp /lib*/libm.so* /tmp/cr/lib/ 2>/dev/null; cp /usr/lib*/libm.so* /tmp/cr/usr/lib/ 2>/dev/null; cp /lib*/libgcc_s* /tmp/cr/lib/ 2>/dev/null; cp /usr/lib*/libgcc_s* /tmp/cr/usr/lib/ 2>/dev/null; cp /usr/lib*/libstdc++* /tmp/cr/usr/lib/ 2>/dev/null; /tmp/fileos-userland chroot /tmp/cr /bin/sh -c 'echo CHROOT_OK' 2>&1")
