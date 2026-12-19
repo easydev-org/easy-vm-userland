@@ -889,7 +889,21 @@ fn app_tar(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if a == "-c" || a == "c" { create = true }
+        // classic (non-dash) option cluster, e.g. `tar cf t.tar f` or `tar xf t.tar`
+        if !a.starts_with('-') && !a.contains('/') && a.chars().all(|c| "cxtfCvzjJpOa".contains(c)) && (a.contains('c') || a.contains('x') || a.contains('t')) {
+            let cs: Vec<char> = a.chars().collect();
+            let mut j = 0;
+            while j < cs.len() {
+                match cs[j] {
+                    'c' => create = true, 'x' => extract = true,
+                    'f' => { if j + 1 < cs.len() { file = Some(cs[j + 1..].iter().collect()); j = cs.len() } else if i + 1 < args.len() { file = Some(args[i + 1].clone()); i += 1 } }
+                    'C' => { if i + 1 < args.len() { dir = args[i + 1].clone(); i += 1 } }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        else if a == "-c" || a == "c" { create = true }
         else if a == "-x" || a == "x" { extract = true }
         else if a == "-f" && i + 1 < args.len() { file = Some(args[i + 1].clone()); i += 1 }
         else if a == "-C" && i + 1 < args.len() { dir = args[i + 1].clone(); i += 1 }

@@ -746,6 +746,7 @@ pub fn sed_script(args: &[String]) -> i32 {
                     let (pat, repl) = (parts[0], parts[1]);
                     let flags = parts.get(2).copied().unwrap_or("");
                     // convert regex-ish pat to our matcher: replace common patterns
+                    if parts.len() >= 3 && flags.contains('p') { printed_here = true; }
                     cur = sed_replace(&cur, pat, repl, flags.contains('g'));
                 }
             } else if let Some(rest) = e.strip_suffix('p') {
