@@ -55,7 +55,10 @@ fn mount_try(src: &str, tgt: &str, fstype: &str) {
     if let Ok(m) = std::fs::read_to_string("/proc/mounts") {
         if m.lines().any(|l| l.split_whitespace().nth(1) == Some(tgt)) { return }
     }
-    unsafe { crate::sys::mount(src, tgt, fstype); }
+    let r = unsafe { crate::sys::mount(src, tgt, fstype) };
+    if r != 0 {
+        log(&format!("mount {} on {} type {} failed: {}", src, tgt, fstype, std::io::Error::last_os_error()));
+    }
 }
 
 fn make_dev_nodes() {
@@ -147,16 +150,24 @@ fn pseudo_fs_linux() {
 /// read-only, overlay the writable paths (/tmp, /var, /root, /etc) with tmpfs.
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
 fn pseudo_fs_bsd() {
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    {
+        // FreeBSD/DragonFly have devfs/procfs. Mount devfs first so /dev/console keeps working.
+        mount_try("devfs", "/dev", "devfs");
+        mount_try("procfs", "/proc", "procfs");
+    }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    {
+        // NetBSD/OpenBSD have no devfs: keep the static nodes and overlay the writable dirs.
+        make_dev_nodes();
+    }
     #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
     {
-        mount_try("tmpfs", "/dev", "tmpfs");
         mount_try("tmpfs", "/tmp", "tmpfs");
-        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-        mount_try("tmpfs", "/var", "tmpfs");
-        #[cfg(target_os = "netbsd")]
-        mount_try("tmpfs", "/var", "tmpfs");
         #[cfg(target_os = "openbsd")]
         mount_try("mfs", "/var", "mfs");
+        #[cfg(not(target_os = "openbsd"))]
+        mount_try("tmpfs", "/var", "tmpfs");
         mount_try("tmpfs", "/root", "tmpfs");
         mount_try("tmpfs", "/etc", "tmpfs");
     }
@@ -166,12 +177,13 @@ fn pseudo_fs_bsd() {
         mount_try("tmpfs", "/var", "tmpfs");
         mount_try("tmpfs", "/root", "tmpfs");
     }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
     make_dev_nodes();
 }
 
 
-/// fork()+execve() the agent directly (no std::process machinery). stdio: console if available,
-/// else /dev/null, else inherited. Returns the child pid.
+/// fork()+execve() the agent directly (no std::process machinery). stdio: console if available.
+/// Used on BSD/Solaris PID-1 where std::process can fail or when stdio is not set up.
 #[cfg(not(target_os = "linux"))]
 unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
     let c_prog = std::ffi::CString::new(prog).unwrap();
