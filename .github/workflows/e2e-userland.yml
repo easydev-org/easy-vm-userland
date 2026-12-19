@@ -83,16 +83,19 @@ jobs:
             cp target/release/fileos-userland userland-freebsd-amd64
             ./userland-freebsd-amd64 os
 
-      - name: Build in NetBSD VM
+      - name: Build netbsd (cross, zig cc linker)
         if: ${{ matrix.os == 'netbsd' }}
-        uses: vmactions/netbsd-vm@v1
-        with:
-          usesh: true
-          prepare: pkg_add rust || true
-          run: |
-            cargo build --release
-            cp target/release/fileos-userland userland-netbsd-amd64
-            ./userland-netbsd-amd64 os
+        run: |
+          set -eu
+          rustup target add x86_64-unknown-netbsd
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+          tar xJf /tmp/zig.tar.xz -C /opt
+          ln -sf /opt/zig-x86_64-linux-0.17.1/zig /usr/local/bin/zig
+          export ZIG_TARGET=x86_64-netbsd
+          CARGO_TARGET_X86_64_UNKNOWN_NETBSD_LINKER="$PWD/scripts/zig-link.sh" \
+            cargo build --release --target x86_64-unknown-netbsd
+          cp target/x86_64-unknown-netbsd/release/fileos-userland userland-netbsd-amd64
+          file userland-netbsd-amd64
 
       - name: Build in OpenBSD VM
         if: ${{ matrix.os == 'openbsd' }}
