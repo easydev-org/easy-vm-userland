@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/userland"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

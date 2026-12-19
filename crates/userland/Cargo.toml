@@ -1,0 +1,15 @@
+[package]
+name = "fileos-userland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FileOS minimal portable userland for the 7 FileOS appliance OSes: multicall coreutils, sh, init, DHCP client, chroot/mount glue. Reuses each OS's libc."
+
+[[bin]]
+name = "fileos-userland"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[target.'cfg(unix)'.dependencies]

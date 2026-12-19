@@ -1,0 +1,62 @@
+use std::ffi::CString;
+
+fn basename(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+fn main() {
+    // Re-exec as ourselves with argv[0]="sh" when started as */sh (single binary build).
+    let args: Vec<String> = std::env::args().collect();
+    let argv0 = if args.is_empty() { String::new() } else { basename(&args[0]).to_string() };
+    let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+
+    let code = match argv0.as_str() {
+        "sh" | "ash" | "bash" => fileos_userland::shell::shell_main(&rest),
+        "userland" | "fileos-userland" | "init" | "fileos-init" => {
+            if rest.first().map(|s| s == "shell" || s == "sh").unwrap_or(false) {
+                fileos_userland::shell::shell_main(&rest[1..])
+            } else if rest.first().map(|s| s == "init").unwrap_or(false) {
+                if rest.iter().any(|a| a == "--starter") {
+                    fileos_userland::init::run_starter()
+                } else if fileos_userland::os::pid() == 1 {
+                    fileos_userland::init::run_pid1()
+                } else {
+                    fileos_userland::init::run_starter()
+                }
+            } else if rest.first().map(|s| s == "dhcp").unwrap_or(false) {
+                fileos_userland::init::dhcp_cmd(&rest[1..])
+            } else if rest.first().map(|s| s == "initd").unwrap_or(false) {
+                fileos_userland::init::run_pid1()
+            } else if rest.first().map(|s| s == "list").unwrap_or(false) {
+                println!("{}", fileos_userland::applets::list().join(" "));
+                0
+            } else if rest.first().map(|s| s == "os").unwrap_or(false) {
+                println!("{}", fileos_userland::os::OS_NAME);
+                0
+            } else {
+                // default: if invoked as `userland <applet> ...`, dispatch
+                if let Some(first) = rest.first() {
+                    if fileos_userland::applets::list().contains(&first.as_str()) {
+                        fileos_userland::applets::run(first, &rest[1..])
+                    } else {
+                        fileos_userland::shell::shell_main(&rest)
+                    }
+                } else {
+                    // no args: usage
+                    eprintln!("usage: fileos-userland <applet> [args...] | sh [-c cmd] | init [--starter] | dhcp");
+                    1
+                }
+            }
+        }
+        "easy-hypervisor-agent" => {
+            // helper: exec agent if present (not needed normally)
+            eprintln!("fileos-userland: not the agent");
+            127
+        }
+        other => fileos_userland::applets::run(other, &rest),
+    };
+    std::process::exit(code);
+}
+
+#[allow(dead_code)]
+fn _unused() { let _ = CString::new(""); }

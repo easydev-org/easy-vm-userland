@@ -1,0 +1,176 @@
+name: build-userland
+
+# Build the FileOS self-written userland (multicall coreutils + mini-sh + init + DHCP client)
+# for all 7 FileOS appliance OSes, mirroring easy-hypervisor-agent's 7-OS matrix:
+#   cross on ubuntu:  linux (musl, static)
+#   QEMU VMs (vmactions): freebsd, netbsd, openbsd, dragonfly, solaris, illumos (OmniOS)
+#
+# Artifacts: userland-<os>-amd64 (single multicall binary; argv[0]=sh -> shell, argv[0]=<applet> -> applet).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (musl, static)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build (static musl)
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/fileos-userland userland-linux-amd64
+          file userland-linux-amd64
+          if readelf -l userland-linux-amd64 | grep -q 'Requesting program interpreter'; then
+            echo "::error::linux userland is not static"; exit 1
+          fi
+          ./userland-linux-amd64 os
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-linux-amd64
+          path: userland-linux-amd64
+
+  freebsd:
+    name: FreeBSD (QEMU VM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y rust
+          run: |
+            cargo build --release
+            cp target/release/fileos-userland userland-freebsd-amd64
+            file userland-freebsd-amd64
+            ./userland-freebsd-amd64 os
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-freebsd-amd64
+          path: userland-freebsd-amd64
+
+  netbsd:
+    name: NetBSD (QEMU VM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in NetBSD VM
+        uses: vmactions/netbsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            export PKG_PATH="https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/$(uname -r)/All"
+            pkg_add rust || true
+          run: |
+            cargo build --release || echo "::error::netbsd build failed"
+            cp target/release/fileos-userland userland-netbsd-amd64
+            file userland-netbsd-amd64
+            ./userland-netbsd-amd64 os
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-netbsd-amd64
+          path: userland-netbsd-amd64
+
+  openbsd:
+    name: OpenBSD (QEMU VM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: '7.8'
+          usesh: true
+          prepare: |
+            pkg_add rust || true
+          run: |
+            cargo build --release || echo "::error::openbsd build failed"
+            cp target/release/fileos-userland userland-openbsd-amd64
+            file userland-openbsd-amd64
+            ./userland-openbsd-amd64 os
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-openbsd-amd64
+          path: userland-openbsd-amd64
+
+  dragonfly:
+    name: DragonFly (QEMU VM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in DragonFly VM
+        uses: vmactions/dragonflybsd-vm@v1
+        with:
+          release: '6.4'
+          usesh: true
+          prepare: |
+            pkg install -y rust
+          run: |
+            cargo build --release || echo "::error::dragonfly build failed"
+            cp target/release/fileos-userland userland-dragonfly-amd64
+            file userland-dragonfly-amd64
+            ./userland-dragonfly-amd64 os
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-dragonfly-amd64
+          path: userland-dragonfly-amd64
+
+  solaris:
+    name: Solaris 11.4 (QEMU VM)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in Solaris VM
+        uses: vmactions/solaris-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install --accept gcc-13 || pkg install --accept gcc
+          run: |
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cargo build --release
+            cp target/release/fileos-userland userland-solaris-amd64
+            file userland-solaris-amd64
+            ./userland-solaris-amd64 os
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-solaris-amd64
+          path: userland-solaris-amd64
+
+  illumos:
+    name: illumos/OmniOS (QEMU VM)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in OmniOS VM (illumos ABI)
+        uses: vmactions/omnios-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install --accept gcc13 || pkg install --accept gcc
+          run: |
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            . "$HOME/.cargo/env"
+            cargo build --release
+            cp target/release/fileos-userland userland-illumos-amd64
+            file userland-illumos-amd64
+            ./userland-illumos-amd64 os
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-illumos-amd64
+          path: userland-illumos-amd64

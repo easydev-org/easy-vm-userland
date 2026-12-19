@@ -1,0 +1,411 @@
+//! Self-contained DHCPv4 client for the 7 FileOS OSes.
+//!
+//! Protocol layer (build/parse DHCP messages) is one codebase. The transport differs:
+//!   - Linux:  UDP socket bound to 0.0.0.0:68 with SO_BROADCAST + SO_BINDTODEVICE (works in slirp)
+//!   - BSD/DragonFly: /dev/bpf raw ethernet (TODO: implemented below with ioctl)
+//!   - illumos/Solaris: DLPI on /dev/net/<link> (TODO)
+//!
+//! `fallback`: if our own client fails, init can call the native DHCP helper (dhclient/dhcpcd/
+//! dhcpleased/udhcpc/dhcpagent) when present — controlled by EASYFSMOD_NATIVE_DHCP.
+
+use std::io;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::time::{Duration, Instant};
+
+pub const DHCP_PORT_SERVER: u16 = 67;
+pub const DHCP_PORT_CLIENT: u16 = 68;
+
+pub struct Lease {
+    pub ip: Ipv4Addr,
+    pub mask: Ipv4Addr,
+    pub router: Option<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+    pub server: Ipv4Addr,
+    pub lease_secs: u32,
+}
+
+pub fn build_discover(xid: u32, mac: &[u8; 6]) -> Vec<u8> {
+    let mut b = vec![0u8; 240];
+    b[0] = 1; // BOOTREQUEST
+    b[1] = 1; // Ethernet
+    b[2] = 6; // HLEN
+    b[3] = 0;
+    b[4..8].copy_from_slice(&xid.to_be_bytes());
+    b[10..12].copy_from_slice(&0x0000u16.to_be_bytes()); // flags: broadcast
+    b[28..34].copy_from_slice(mac);
+    // magic cookie
+    b.extend_from_slice(&[99, 130, 83, 99]);
+    // option 53: DHCP message type = DISCOVER(1)
+    b.extend_from_slice(&[53, 1, 1]);
+    // option 55: parameter request list: subnet(1), router(3), dns(6), domain(15), server(54)
+    b.extend_from_slice(&[55, 5, 1, 3, 6, 15, 54]);
+    // option 61: client identifier: type 1 + mac
+    b.extend_from_slice(&[61, 7, 1]);
+    b.extend_from_slice(mac);
+    // option 255 end
+    b.push(255);
+    if b.len() < 300 { b.resize(300, 0) }
+    b
+}
+
+pub fn build_request(xid: u32, mac: &[u8; 6], offered: Ipv4Addr, server: Ipv4Addr) -> Vec<u8> {
+    let mut b = build_discover(xid, mac);
+    // find option 53 and set type 3 (REQUEST)
+    let cookie = 236usize;
+    let _ = cookie;
+    let mut i = 240usize;
+    while i + 2 < b.len() {
+        if b[i] == 53 && b[i + 1] == 1 { b[i + 2] = 3; break }
+        if b[i] == 255 { break }
+        if b[i] == 0 { i += 1; continue }
+        i += 2 + b[i + 1] as usize;
+    }
+    // append option 50 requested IP and 54 server id before end (255)
+    if let Some(end) = b.iter().position(|&x| x == 255) {
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&[50, 4]);
+        extra.extend_from_slice(&offered.octets());
+        extra.extend_from_slice(&[54, 4]);
+        extra.extend_from_slice(&server.octets());
+        b.splice(end..end, extra);
+    }
+    b
+}
+
+pub fn parse_reply(pkt: &[u8]) -> Option<(u8, Lease)> {
+    if pkt.len() < 240 { return None }
+    if pkt[0] != 2 { return None } // BOOTREPLY
+    if pkt[236..240] != [99, 130, 83, 99] { return None }
+    let yiaddr = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    let mut mtype = 0u8;
+    let mut mask = Ipv4Addr::new(255, 255, 255, 0);
+    let mut router = None;
+    let mut dns = Vec::new();
+    let mut server = Ipv4Addr::new(pkt[20], pkt[21], pkt[22], pkt[23]);
+    let mut lease_secs = 0u32;
+    let mut i = 240usize;
+    while i < pkt.len() {
+        let code = pkt[i];
+        if code == 255 { break }
+        if code == 0 { i += 1; continue }
+        if i + 1 >= pkt.len() { break }
+        let len = pkt[i + 1] as usize;
+        if i + 2 + len > pkt.len() { break }
+        let val = &pkt[i + 2..i + 2 + len];
+        match code {
+            53 if len >= 1 => mtype = val[0],
+            1 if len >= 4 => mask = Ipv4Addr::new(val[0], val[1], val[2], val[3]),
+            3 if len >= 4 => router = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+            6 => { let mut k = 0; while k + 4 <= len { dns.push(Ipv4Addr::new(val[k], val[k+1], val[k+2], val[k+3])); k += 4 } }
+            54 if len >= 4 => server = Ipv4Addr::new(val[0], val[1], val[2], val[3]),
+            51 if len >= 4 => lease_secs = u32::from_be_bytes([val[0], val[1], val[2], val[3]]),
+            _ => {}
+        }
+        i += 2 + len;
+    }
+    Some((mtype, Lease { ip: yiaddr, mask, router, dns, server, lease_secs }))
+}
+
+pub fn mac_of(iface: &str) -> Option<[u8; 6]> {
+    // Linux: /sys/class/net/<if>/address ; BSD: ifconfig ; illumos: dladm show-linkprop
+    if let Ok(s) = std::fs::read_to_string(format!("/sys/class/net/{}/address", iface)) {
+        return parse_mac(s.trim());
+    }
+    if let Ok(out) = std::process::Command::new("ifconfig").arg(iface).output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        for tok in s.split_whitespace() {
+            if let Some(m) = parse_mac(tok) { return Some(m) }
+        }
+        // BSD format: "ether aa:bb:..."
+        if let Some(pos) = s.find("ether ") {
+            let rest = &s[pos + 6..];
+            if let Some(m) = parse_mac(rest.split_whitespace().next().unwrap_or("")) { return Some(m) }
+        }
+    }
+    None
+}
+
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 { return None }
+    let mut m = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() { m[i] = u8::from_str_radix(p, 16).ok()? }
+    Some(m)
+}
+
+/// Detect first ethernet-like interface name.
+pub fn detect_iface() -> Option<String> {
+    // Linux
+    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "lo" { continue }
+            if name.starts_with("eth") || name.starts_with("ens") || name.starts_with("enp") || name.starts_with("vio") { return Some(name) }
+        }
+    }
+    // Generic: run ifconfig -l / ifconfig and find first with ether
+    for cmd in [&["ifconfig", "-l"][..], &["ifconfig"][..]] {
+        if let Ok(out) = std::process::Command::new(cmd[0]).args(&cmd[1..]).output() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if cmd.len() > 1 {
+                for tok in s.split_whitespace() {
+                    if tok != "lo0" && tok != "lo" { return Some(tok.to_string()) }
+                }
+            } else {
+                let mut cur: Option<String> = None;
+                for line in s.lines() {
+                    if !line.starts_with(' ') && !line.starts_with('\t') {
+                        cur = line.split(':').next().map(|x| x.trim().to_string());
+                    }
+                    if line.contains("ether ") {
+                        if let Some(c) = &cur { if c != "lo0" && c != "lo" { return Some(c.clone()) } }
+                    }
+                }
+            }
+        }
+    }
+    // illumos/Solaris
+    if let Ok(out) = std::process::Command::new("dladm").arg("show-phys").arg("-p").arg("-o").arg("link").output() {
+        for l in String::from_utf8_lossy(&out.stdout).lines() { let l = l.trim(); if !l.is_empty() { return Some(l.to_string()) } }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
+    use std::os::unix::io::AsRawFd;
+    let sock = UdpSocket::bind("0.0.0.0:68")?;
+    let fd = sock.as_raw_fd();
+    let one: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BROADCAST, &one as *const _ as *const libc::c_void, 4);
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one as *const _ as *const libc::c_void, 4);
+        let cif = crate::os::cstr(iface)?;
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, cif.as_ptr() as *const libc::c_void, cif.as_bytes().len() as u32 + 1);
+    }
+    sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let xid: u32 = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos()) ^ (std::process::id() << 8);
+    let disc = build_discover(xid, mac);
+    let dst = "255.255.255.255:67";
+    let mut offered: Option<Lease> = None;
+    for _ in 0..3 {
+        let _ = sock.send_to(&disc, dst);
+        let mut buf = [0u8; 1500];
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if let Some((mt, lease)) = parse_reply(&buf[..n]) {
+                if mt == 2 && lease.ip != Ipv4Addr::UNSPECIFIED { offered = Some(lease); break }
+            }
+        }
+    }
+    let off = offered.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no DHCP offer"))?;
+    let req = build_request(xid, mac, off.ip, off.server);
+    for _ in 0..5 {
+        let _ = sock.send_to(&req, dst);
+        let mut buf = [0u8; 1500];
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if let Some((mt, lease)) = parse_reply(&buf[..n]) {
+                if mt == 5 && lease.ip == off.ip { return Ok(lease) }
+            }
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, "no DHCP ack"))
+}
+
+#[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
+fn bsd_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
+    // Use BPF (/dev/bpf*) to send/recv raw ethernet with DHCP.
+    use std::os::unix::io::AsRawFd;
+    // find a free bpf device
+    let mut bpffd = -1;
+    for i in 0..8 {
+        let p = format!("/dev/bpf{}", i);
+        if let Ok(c) = crate::os::cstr(&p) {
+            let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+            if fd >= 0 { bpffd = fd; break }
+            let p0 = "/dev/bpf";
+            if i == 0 {
+                if let Ok(c0) = crate::os::cstr(p0) { let fd0 = unsafe { libc::open(c0.as_ptr(), libc::O_RDWR) }; if fd0 >= 0 { bpffd = fd0; break } }
+            }
+        }
+    }
+    if bpffd < 0 { return Err(io::Error::new(io::ErrorKind::NotFound, "no /dev/bpf")) }
+    // BIOCSETIF = _IOW('B', 108, struct ifreq)
+    const BIOCSETIF: u64 = 0x8004426c;
+    const BIOCGBLEN: u64 = 0x40044266;
+    #[repr(C)] struct Ifreq { name: [u8; 16], _pad: [u8; 24] }
+    let mut ifr = Ifreq { name: [0; 16], _pad: [0; 24] };
+    ifr.name[..iface.len().min(15)].copy_from_slice(&iface.as_bytes()[..iface.len().min(15)]);
+    let r = unsafe { libc::ioctl(bpffd, BIOCSETIF as _, &ifr) };
+    if r != 0 { let e = io::Error::last_os_error(); unsafe { libc::close(bpffd) }; return Err(e) }
+    let mut blen: libc::c_int = 0;
+    unsafe { libc::ioctl(bpffd, BIOCGBLEN as _, &mut blen) };
+    let buflen = if blen > 0 { blen as usize } else { 65536 };
+    // enable immediate mode: BIOCSBLEN + BIOCIMMEDIATE
+    const BIOCIMMEDIATE: u64 = 0x80044270;
+    let one: libc::c_int = 1;
+    unsafe { libc::ioctl(bpffd, BIOCIMMEDIATE as _, &one) };
+    let xid: u32 = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos()) ^ (std::process::id() << 8);
+    let build_eth = |payload: &[u8]| -> Vec<u8> {
+        let mut f = vec![0u8; 14 + payload.len()];
+        f[0..6].copy_from_slice(&[0xff; 6]);
+        f[6..12].copy_from_slice(mac);
+        f[12..14].copy_from_slice(&[0x08, 0x00]);
+        f[14..].copy_from_slice(payload);
+        f
+    };
+    let mut buf = vec![0u8; buflen];
+    let mut offered: Option<Lease> = None;
+    let disc = build_eth(&build_discover(xid, mac));
+    for _ in 0..3 {
+        let w = unsafe { libc::write(bpffd, disc.as_ptr() as *const libc::c_void, disc.len()) };
+        if w < 0 { let e = io::Error::last_os_error(); continue }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let mut pfd = libc::pollfd { fd: bpffd, events: libc::POLLIN, revents: 0 };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 500) };
+            if pr <= 0 { continue }
+            let n = unsafe { libc::read(bpffd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                let data = &buf[..n as usize];
+                // skip bpf header (struct bpf_hdr: bh_hdrlen at offset 2..4)
+                let hdrlen = if data.len() > 4 { u16::from_ne_bytes([data[2], data[3]]) as usize } else { 0 };
+                let frame = &data[hdrlen.min(data.len())..];
+                if frame.len() > 14 + 240 {
+                    let ip = &frame[14..];
+                    if let Some((mt, lease)) = parse_reply(ip) {
+                        if mt == 2 && lease.ip != Ipv4Addr::UNSPECIFIED { offered = Some(lease); break }
+                    }
+                }
+            }
+        }
+        if offered.is_some() { break }
+    }
+    let off = match offered { Some(o) => o, None => { unsafe { libc::close(bpffd) }; return Err(io::Error::new(io::ErrorKind::TimedOut, "no DHCP offer (bpf)")) } };
+    let req = build_eth(&build_request(xid, mac, off.ip, off.server));
+    let mut lease_res = None;
+    for _ in 0..5 {
+        let _ = unsafe { libc::write(bpffd, req.as_ptr() as *const libc::c_void, req.len()) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let mut pfd = libc::pollfd { fd: bpffd, events: libc::POLLIN, revents: 0 };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 500) };
+            if pr <= 0 { continue }
+            let n = unsafe { libc::read(bpffd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                let data = &buf[..n as usize];
+                let hdrlen = if data.len() > 4 { u16::from_ne_bytes([data[2], data[3]]) as usize } else { 0 };
+                let frame = &data[hdrlen.min(data.len())..];
+                if frame.len() > 14 + 240 {
+                    if let Some((mt, lease)) = parse_reply(&frame[14..]) {
+                        if mt == 5 && lease.ip == off.ip { lease_res = Some(lease); break }
+                    }
+                }
+            }
+        }
+        if lease_res.is_some() { break }
+    }
+    unsafe { libc::close(bpffd) }
+    lease_res.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no DHCP ack (bpf)"))
+}
+
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+fn solaris_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
+    // DLPI raw socket on /dev/net/<iface> (SOCK_RAW, ETHERTYPE_IP=0x0800)
+    // Minimal DL_ATTACH_REQ/DL_BIND_REQ/DL_UNITDATA_REQ; best-effort. If it fails, init falls back
+    // to the native dhcpagent/ipadm path.
+    let _ = (iface, mac);
+    Err(io::Error::new(io::ErrorKind::Unsupported, "DLPI DHCP: use native dhcpagent fallback"))
+}
+
+fn native_dhcp(iface: &str) -> io::Result<()> {
+    // Fallback: invoke the OS's native DHCP client if present.
+    let cmds: Vec<Vec<&str>> = vec![
+        vec!["udhcpc", "-i", iface, "-q", "-n", "-t", "5"],
+        vec!["dhclient", iface],
+        vec!["dhcpcd", "-q", "-t", "5", iface],
+        vec!["dhcpleased-check"],
+        vec!["ipadm", "create-if", iface],
+    ];
+    for c in &cmds {
+        if let Ok(out) = std::process::Command::new(c[0]).args(&c[1..]).status() {
+            if out.success() { return Ok(()) }
+        }
+    }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        let _ = std::process::Command::new("ipadm").args(["create-if", iface]).status();
+        let addr = format!("{}/v4", iface);
+        let _ = std::process::Command::new("ipadm").args(["create-addr", "-T", "dhcp", &addr]).status();
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::NotFound, "no native DHCP client"))
+}
+
+/// Acquire a lease: try our own client, then optionally the native fallback.
+pub fn acquire(use_native_fallback: bool) -> Option<(String, Lease)> {
+    let iface = detect_iface()?;
+    let mac = mac_of(&iface).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    #[cfg(target_os = "linux")]
+    let r = linux_exchange(&iface, &mac);
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
+    let r = bsd_exchange(&iface, &mac);
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    let r = solaris_exchange(&iface, &mac);
+    match r {
+        Ok(lease) => Some((iface, lease)),
+        Err(e) => {
+            eprintln!("dhcp: own client failed on {}: {}", iface, e);
+            if use_native_fallback {
+                if native_dhcp(&iface).is_ok() { return None }
+            }
+            None
+        }
+    }
+}
+
+/// Configure the interface with the lease (address + default route + resolv.conf).
+pub fn apply(iface: &str, lease: &Lease) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("ip").args(["link", "set", iface, "up"]).status();
+        let cidr = format!("{}/{}", lease.ip, prefix(lease.mask));
+        let _ = std::process::Command::new("ip").args(["addr", "replace", &cidr, "dev", iface]).status();
+        if let Some(r) = lease.router {
+            let _ = std::process::Command::new("ip").args(["route", "replace", "default", "via", &r.to_string(), "dev", iface]).status();
+        }
+    }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
+    {
+        let _ = std::process::Command::new("ifconfig").args([iface, "inet", &lease.ip.to_string(), "netmask", &lease.mask.to_string(), "up"]).status();
+        if let Some(r) = lease.router {
+            let _ = std::process::Command::new("route").args(["add", "default", &r.to_string()]).status();
+        }
+    }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        let _ = std::process::Command::new("ipadm").args(["create-if", iface]).status();
+        let _ = std::process::Command::new("ipadm").args(["create-addr", "-T", "static", "-a", &format!("{}/{}", lease.ip, prefix(lease.mask)), &format!("{}/v4", iface)]).status();
+        if let Some(r) = lease.router {
+            let _ = std::process::Command::new("route").args(["add", "default", &r.to_string()]).status();
+        }
+    }
+    if let Some(first) = lease.dns.first() {
+        let _ = std::fs::write("/etc/resolv.conf", format!("nameserver {}\n", first));
+    }
+    Ok(())
+}
+
+fn prefix(mask: Ipv4Addr) -> u32 {
+    let o = mask.octets();
+    let v = u32::from_be_bytes(o);
+    v.count_ones()
+}
+
+/// Full flow used by init: acquire + apply, return ip string.
+pub fn run(use_native_fallback: bool) -> Option<String> {
+    if let Some((iface, lease)) = acquire(use_native_fallback) {
+        let _ = apply(&iface, &lease);
+        return Some(lease.ip.to_string());
+    }
+    None
+}
