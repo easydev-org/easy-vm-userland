@@ -331,12 +331,12 @@ fn linux_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
 }
 
 /// Configure an interface on BSDs with raw ioctls (works with no `ifconfig` binary on a scratch
-/// root). FreeBSD uses SIOCAIFADDR (one ioctl sets addr+mask+broadcast); NetBSD/OpenBSD/DragonFly
-/// use SIOCSIFADDR + SIOCSIFNETMASK after bringing the link up with SIOCSIFFLAGS.
+/// root). Returns Err(step) naming the failing ioctl for diagnostics.
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
-pub fn bsd_iface_setup(iface: &str, ip: Ipv4Addr, mask: Ipv4Addr, gw: Ipv4Addr) -> bool {
+pub fn bsd_iface_setup(iface: &str, ip: Ipv4Addr, mask: Ipv4Addr, gw: Ipv4Addr) -> Result<(), String> {
+    let _ = gw;
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-    if fd < 0 { return false }
+    if fd < 0 { return Err(format!("socket: {}", io::Error::last_os_error())) }
     #[repr(C)] struct Ifreq { name: [u8; 16], addr: libc::sockaddr }
     fn zeroed_ifreq(iface: &str) -> Ifreq {
         let mut ifr: Ifreq = unsafe { std::mem::zeroed() };
@@ -344,28 +344,21 @@ pub fn bsd_iface_setup(iface: &str, ip: Ipv4Addr, mask: Ipv4Addr, gw: Ipv4Addr) 
         ifr.name[..n].copy_from_slice(&iface.as_bytes()[..n]);
         ifr
     }
-    // bring the interface up: SIOCGIFFLAGS/SIOCSIFFLAGS are 0x8913/0x8914 on all BSDs
     const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
     const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
     let mut ifr = zeroed_ifreq(iface);
-    let r = unsafe { libc::ioctl(fd, SIOCGIFFLAGS as _, &mut ifr) };
-    if r != 0 { unsafe { libc::close(fd) }; return false }
-    // flags live at the start of the ifreq union (c_short)
+    if unsafe { libc::ioctl(fd, SIOCGIFFLAGS as _, &mut ifr) } != 0 {
+        let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
+        return Err(format!("SIOCGIFFLAGS: {}", e));
+    }
     let flags_ptr = &mut ifr.addr as *mut libc::sockaddr as *mut libc::c_short;
     unsafe { *flags_ptr |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short; }
-    if unsafe { libc::ioctl(fd, SIOCSIFFLAGS as _, &ifr) } != 0 { unsafe { libc::close(fd) }; return false }
-
-    let fill_sin = |ifr: &mut Ifreq, a: Ipv4Addr| {
-        let sin = &mut ifr.addr as *mut libc::sockaddr as *mut libc::sockaddr_in;
-        unsafe {
-            (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
-            (*sin).sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-            (*sin).sin_addr.s_addr = u32::from_ne_bytes(a.octets());
-        }
-    };
+    if unsafe { libc::ioctl(fd, SIOCSIFFLAGS as _, &ifr) } != 0 {
+        let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
+        return Err(format!("SIOCSIFFLAGS: {}", e));
+    }
     #[cfg(target_os = "freebsd")]
     {
-        // struct ifaliasreq { char ifra_name[16]; sockaddr ifra_addr, ifra_broadaddr, ifra_mask; }
         #[repr(C)] struct Ifaliasreq { name: [u8; 16], addr: libc::sockaddr, broad: libc::sockaddr, mask: libc::sockaddr }
         let mut ar: Ifaliasreq = unsafe { std::mem::zeroed() };
         let n = iface.len().min(15);
@@ -380,46 +373,43 @@ pub fn bsd_iface_setup(iface: &str, ip: Ipv4Addr, mask: Ipv4Addr, gw: Ipv4Addr) 
             }
         }
         const SIOCAIFADDR: libc::c_ulong = 0x8040691a;
-        let r = unsafe { libc::ioctl(fd, SIOCAIFADDR as _, &ar) };
-        if r != 0 { unsafe { libc::close(fd) }; return false }
+        if unsafe { libc::ioctl(fd, SIOCAIFADDR as _, &ar) } != 0 {
+            let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
+            return Err(format!("SIOCAIFADDR: {}", e));
+        }
     }
     #[cfg(not(target_os = "freebsd"))]
     {
-        // NetBSD/OpenBSD/DragonFly: in_ifaddrreq { ifra_name[16], ifra_addr, ifra_dstaddr, ifra_mask }
-        // SIOCAIFADDR is preferable where it exists; fall back to SIOCSIFADDR + SIOCSIFNETMASK.
+        let fill_sin = |ifr: &mut Ifreq, a: Ipv4Addr| {
+            let sin = &mut ifr.addr as *mut libc::sockaddr as *mut libc::sockaddr_in;
+            unsafe {
+                (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
+                (*sin).sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                (*sin).sin_addr.s_addr = u32::from_ne_bytes(a.octets());
+            }
+        };
         let mut ifr2 = zeroed_ifreq(iface);
         fill_sin(&mut ifr2, ip);
-        let r = unsafe { libc::ioctl(fd, 0x8916 as _ /* SIOCSIFADDR */, &ifr2) };
-        if r != 0 { unsafe { libc::close(fd) }; return false }
+        if unsafe { libc::ioctl(fd, 0x8916 as _, &ifr2) } != 0 {
+            let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
+            return Err(format!("SIOCSIFADDR: {}", e));
+        }
         let mut ifr3 = zeroed_ifreq(iface);
         fill_sin(&mut ifr3, mask);
-        let r = unsafe { libc::ioctl(fd, 0x891c as _ /* SIOCSIFNETMASK */, &ifr3) };
-        if r != 0 { unsafe { libc::close(fd) }; return false }
+        if unsafe { libc::ioctl(fd, 0x891c as _, &ifr3) } != 0 {
+            let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
+            return Err(format!("SIOCSIFNETMASK: {}", e));
+        }
     }
     unsafe { libc::close(fd) };
-    // default route: add via a routing socket (no `route` binary needed)
-    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-    { let _ = bsd_add_default_route(iface, gw); }
-    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
-    { let _ = bsd_add_default_route(iface, gw); }
-    true
+    let _ = bsd_add_default_route(iface, gw);
+    Ok(())
 }
 
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
 fn bsd_add_default_route(iface: &str, gw: Ipv4Addr) -> bool {
-    // If a `route` binary exists (some images have one), prefer it; otherwise use the routing
-    // socket RTM_ADD message.
-    for d in ["/sbin", "/usr/sbin", "/bin", "/usr/bin"] {
-        let p = format!("{}/route", d);
-        if std::path::Path::new(&p).exists() {
-            if let Ok(st) = std::process::Command::new(&p).args(["add", "default", &gw.to_string()]).status() {
-                if st.success() { return true }
-            }
-        }
-    }
     let _ = iface;
-    // routing socket: RTM_ADD = 1 (FreeBSD/DragonFly) or 1 (NetBSD/OpenBSD too: RTM_ADD=0x1).
-    // Build a minimal rt_msghdr + sockaddr_in(dst=0.0.0.0) + sockaddr_in(gateway).
+    // RTM_ADD via routing socket (version 5 on FreeBSD/DragonFly, 3 on NetBSD/OpenBSD)
     let fd = unsafe { libc::socket(libc::AF_ROUTE, libc::SOCK_RAW, 0) };
     if fd < 0 { return false }
     #[repr(C)] struct RtMsgHdr {
@@ -430,7 +420,6 @@ fn bsd_add_default_route(iface: &str, gw: Ipv4Addr) -> bool {
     #[repr(C)] #[derive(Clone, Copy)] struct SockaddrIn {
         sin_len: u8, sin_family: u8, sin_port: u16, sin_addr: u32, sin_zero: [u8; 8],
     }
-    // RTA_DST=0x1, RTA_GATEWAY=0x2 ; RTF_UP=0x1, RTF_GATEWAY=0x2
     const RTM_ADD: u8 = 1;
     const RTA_DST: i32 = 0x1;
     const RTA_GATEWAY: i32 = 0x2;
@@ -452,8 +441,7 @@ fn bsd_add_default_route(iface: &str, gw: Ipv4Addr) -> bool {
     unsafe {
         std::ptr::copy_nonoverlapping(&dst as *const _ as *const u8, buf.as_mut_ptr().add(hdr_len), 16);
         std::ptr::copy_nonoverlapping(&gwsa as *const _ as *const u8, buf.as_mut_ptr().add(hdr_len + 16), 16);
-        let total = hdr_len + 32;
-        (*hdr).rtm_msglen = total as u16;
+        (*hdr).rtm_msglen = (hdr_len + 32) as u16;
     }
     let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, hdr_len + 32) };
     unsafe { libc::close(fd) };

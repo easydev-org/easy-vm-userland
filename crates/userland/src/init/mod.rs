@@ -255,10 +255,20 @@ pub fn run_pid1() -> i32 {
     }
     #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
     if ip.is_none() {
-        if let Some(iface) = crate::dhcp::detect_iface() {
-            if crate::dhcp::bsd_iface_setup(&iface, std::net::Ipv4Addr::new(10, 0, 2, 15), std::net::Ipv4Addr::new(255, 255, 255, 0), std::net::Ipv4Addr::new(10, 0, 2, 2)) {
-                ip = Some("10.0.2.15".into());
+        // detect_iface() falls back to getifaddrs; if even that fails, try the usual names.
+        let iface = crate::dhcp::detect_iface().or_else(|| {
+            let guess = if cfg!(target_os = "netbsd") { "vioif0" }
+                        else if cfg!(target_os = "openbsd") { "vio0" }
+                        else { "vtnet0" };
+            Some(guess.to_string())
+        });
+        if let Some(iface) = iface {
+            match crate::dhcp::bsd_iface_setup(&iface, std::net::Ipv4Addr::new(10, 0, 2, 15), std::net::Ipv4Addr::new(255, 255, 255, 0), std::net::Ipv4Addr::new(10, 0, 2, 2)) {
+                Ok(()) => { ip = Some("10.0.2.15".into()); }
+                Err(e) => log(&format!("iface {} setup failed: {}", iface, e)),
             }
+        } else {
+            log("no network interface found");
         }
     }
     log(&format!("network ip={:?}", ip));

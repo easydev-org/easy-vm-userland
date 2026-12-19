@@ -53,6 +53,13 @@ fn main() {
             eprintln!("fileos-userland: not the agent");
             127
         }
+        other if other.starts_with("/") && other.trim_start_matches("/").contains("init") => {
+            if fileos_userland::os::pid() == 1 {
+                fileos_userland::init::run_pid1()
+            } else {
+                fileos_userland::init::run_starter()
+            }
+        }
         "init" => {
             if rest.iter().any(|a| a == "--starter") || (fileos_userland::os::pid() != 1 && std::env::var("FILEOS_FORCE_PID1").ok().as_deref() != Some("1")) {
                 fileos_userland::init::run_starter()
