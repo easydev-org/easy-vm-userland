@@ -57,6 +57,49 @@ fn make_dev_nodes() {
     }
 }
 
+/// If the kernel mounted the root filesystem read-only (squashfs / erofs / ext4 ro), build a
+/// writable root with overlayfs: tmpfs at /mnt hosts the upper/work dirs, overlay is mounted at
+/// /mnt/overlay and becomes the new root via pivot_root(2). The read-only root stays mounted at
+/// /oldroot as the overlay's lower layer.
+/// Returns true if the overlay root is installed.
+#[cfg(target_os = "linux")]
+fn make_root_writable() -> bool {
+    // probe: can we create a file on /?
+    let probe = "/.fileos-ro-probe";
+    match std::fs::OpenOptions::new().create(true).write(true).open(probe) {
+        Ok(_) => { let _ = std::fs::remove_file(probe); return false }
+        Err(e) if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem || e.raw_os_error() == Some(30) => {}
+        Err(_) => return false,
+    }
+    if std::fs::create_dir_all("/mnt").is_err() { return false }
+    mount_try("tmpfs", "/mnt", "tmpfs");
+    let _ = std::fs::create_dir_all("/mnt/upper");
+    let _ = std::fs::create_dir_all("/mnt/work");
+    let _ = std::fs::create_dir_all("/mnt/overlay/oldroot");
+    let opts = std::ffi::CString::new("lowerdir=/,upperdir=/mnt/upper,workdir=/mnt/work").unwrap();
+    let src = std::ffi::CString::new("overlay").unwrap();
+    let fst = std::ffi::CString::new("overlay").unwrap();
+    let tgt = std::ffi::CString::new("/mnt/overlay").unwrap();
+    if unsafe { libc::mount(src.as_ptr(), tgt.as_ptr(), fst.as_ptr(), 0, opts.as_ptr() as *const libc::c_void) } != 0 {
+        log(&format!("overlay mount failed: {}", std::io::Error::last_os_error()));
+        return false;
+    }
+    // pivot_root(new_root=/mnt/overlay, put_old=/mnt/overlay/oldroot)
+    let newroot = std::ffi::CString::new("/mnt/overlay").unwrap();
+    let putold = std::ffi::CString::new("/mnt/overlay/oldroot").unwrap();
+    const SYS_PIVOT_ROOT: libc::c_long = 155;
+    let r = unsafe { libc::syscall(SYS_PIVOT_ROOT, newroot.as_ptr(), putold.as_ptr()) };
+    if r != 0 {
+        log(&format!("pivot_root failed: {}", std::io::Error::last_os_error()));
+        return false;
+    }
+    let root = std::ffi::CString::new("/").unwrap();
+    unsafe { libc::chdir(root.as_ptr()) };
+    // /oldroot now is the old read-only root; tmpfs /dev, /proc, /sys, /tmp are mounted on it.
+    // Remount the pseudo filesystems in the new root and detach the old ones.
+    true
+}
+
 fn pseudo_fs_linux() {
     make_dev_nodes();
     mount_try("devtmpfs", "/dev", "devtmpfs");
@@ -105,7 +148,28 @@ fn start_shell_if_requested() {
 /// Full PID-1 init (Linux).
 pub fn run_pid1() -> i32 {
     #[cfg(target_os = "linux")]
-    pseudo_fs_linux();
+    {
+        // a read-only squashfs/erofs/ext4 root gets an overlayfs on tmpfs so /etc, /var, /root are writable
+        let overlay = make_root_writable();
+        pseudo_fs_linux();
+        if overlay {
+            // remount pseudo filesystems in the new root (they were mounted on the old root)
+            for p in ["/proc", "/sys", "/dev", "/tmp"] {
+                let c = std::ffi::CString::new(p).unwrap();
+                const MNT_DETACH: libc::c_int = 2;
+                unsafe { libc::umount2(c.as_ptr(), MNT_DETACH) };
+            }
+            make_dev_nodes();
+            mount_try("devtmpfs", "/dev", "devtmpfs");
+            mount_try("proc", "/proc", "proc");
+            mount_try("sysfs", "/sys", "sysfs");
+            mount_try("tmpfs", "/tmp", "tmpfs");
+            mkdir("/dev/pts");
+            mount_try("devpts", "/dev/pts", "devpts");
+            make_dev_nodes();
+        }
+        log(&format!("root writable overlay={}", overlay));
+    }
     // hostname
     let hn = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default();
     if !hn.is_empty() { let _ = crate::os::sethostname(&hn); }
