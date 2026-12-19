@@ -14,9 +14,33 @@ use std::path::Path;
 use std::time::Duration;
 
 pub fn log(msg: &str) {
+    // PID 1 starts with no open stdio; write directly with libc::write and never panic on a
+    // closed fd (Rust's eprint!/println! panic on write errors).
     let line = format!("fileos-init: {}\n", msg);
-    let _ = std::fs::OpenOptions::new().create(true).append(true).open("/dev/console").and_then(|mut f| f.write_all(line.as_bytes()));
-    eprint!("{}", line);
+    let bytes = line.as_bytes();
+    unsafe {
+        let fd = libc::open(b"/dev/console\0".as_ptr() as *const libc::c_char, libc::O_WRONLY | libc::O_APPEND);
+        if fd >= 0 {
+            libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
+            libc::close(fd);
+        }
+        libc::write(2, bytes.as_ptr() as *const libc::c_void, bytes.len());
+    }
+}
+
+/// Give PID 1 a working stdio: open /dev/console and dup it onto fd 0/1/2 when missing.
+fn init_stdio() {
+    unsafe {
+        let fd = libc::open(b"/dev/console\0".as_ptr() as *const libc::c_char, libc::O_RDWR);
+        if fd >= 0 {
+            for t in 0..3 {
+                if libc::fcntl(t, libc::F_GETFD) < 0 {
+                    libc::dup2(fd, t);
+                }
+            }
+            if fd > 2 { libc::close(fd); }
+        }
+    }
 }
 
 fn exists(p: &str) -> bool { Path::new(p).exists() }
@@ -37,8 +61,13 @@ fn mount_try(src: &str, tgt: &str, fstype: &str) {
 fn make_dev_nodes() {
     // minimal static nodes needed before devtmpfs/devfs is available (Linux)
     mkdir("/dev");
+    // console/null majors differ per OS (NetBSD/OpenBSD console is 0,0; FreeBSD 5,1; Linux 5,1)
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    let (c_maj, c_min, n_maj, n_min) = (0u32, 0u32, 2u32, 2u32);
+    #[cfg(not(any(target_os = "netbsd", target_os = "openbsd")))]
+    let (c_maj, c_min, n_maj, n_min) = (5u32, 1u32, 1u32, 3u32);
     let nodes: &[(&str, u32, u32, u32)] = &[
-        ("console", 5, 1, 0o600), ("null", 1, 3, 0o666), ("zero", 1, 5, 0o666),
+        ("console", c_maj, c_min, 0o600), ("null", n_maj, n_min, 0o666), ("zero", 1, 5, 0o666),
         ("full", 1, 7, 0o666), ("random", 1, 8, 0o666), ("urandom", 1, 9, 0o666),
         ("tty", 5, 0, 0o666), ("ttyS0", 4, 64, 0o600), ("loop-control", 10, 237, 0o600),
         ("loop0", 7, 0, 0o600), ("loop1", 7, 1, 0o600), ("loop2", 7, 2, 0o600),
@@ -175,9 +204,12 @@ fn start_shell_if_requested() {
 
 /// Full PID-1 init (Linux).
 pub fn run_pid1() -> i32 {
+    init_stdio();
     log("pid1 enter");
     #[cfg(not(target_os = "linux"))]
     pseudo_fs_bsd();
+    #[cfg(not(target_os = "linux"))]
+    init_stdio();
     log("pid1 after pseudo_fs");
     #[cfg(target_os = "linux")]
     {

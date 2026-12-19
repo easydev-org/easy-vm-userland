@@ -6,11 +6,6 @@ fn basename(s: &str) -> &str {
 
 fn main() {
     // Re-exec as ourselves with argv[0]="sh" when started as */sh (single binary build).
-    // early raw log (before std can panic) for PID-1 debugging on a minimal root
-    {
-        let msg = b"USERLAND_MAIN_START\n";
-        unsafe { libc::write(1, msg.as_ptr() as *const libc::c_void, msg.len()); }
-    }
     let args: Vec<String> = std::env::args().collect();
     let argv0 = if args.is_empty() { String::new() } else { basename(&args[0]).to_string() };
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
