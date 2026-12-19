@@ -114,6 +114,32 @@ fn pseudo_fs_linux() {
     make_dev_nodes();
 }
 
+/// Non-Linux PID-1 startup: mount the pseudo filesystems and, when the ISO9660 root is
+/// read-only, overlay the writable paths (/tmp, /var, /root, /etc) with tmpfs.
+#[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
+fn pseudo_fs_bsd() {
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
+    {
+        mount_try("tmpfs", "/dev", "tmpfs");
+        mount_try("tmpfs", "/tmp", "tmpfs");
+        #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+        mount_try("tmpfs", "/var", "tmpfs");
+        #[cfg(target_os = "netbsd")]
+        mount_try("tmpfs", "/var", "tmpfs");
+        #[cfg(target_os = "openbsd")]
+        mount_try("mfs", "/var", "mfs");
+        mount_try("tmpfs", "/root", "tmpfs");
+        mount_try("tmpfs", "/etc", "tmpfs");
+    }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        mount_try("tmpfs", "/tmp", "tmpfs");
+        mount_try("tmpfs", "/var", "tmpfs");
+        mount_try("tmpfs", "/root", "tmpfs");
+    }
+    make_dev_nodes();
+}
+
 fn start_agent() {
     if exists("/var/run/fileos-agent.pid") { return }
     let candidates = [
@@ -149,6 +175,8 @@ fn start_shell_if_requested() {
 
 /// Full PID-1 init (Linux).
 pub fn run_pid1() -> i32 {
+    #[cfg(not(target_os = "linux"))]
+    pseudo_fs_bsd();
     #[cfg(target_os = "linux")]
     {
         // a read-only squashfs/erofs/ext4 root gets an overlayfs on tmpfs so /etc, /var, /root are writable
@@ -189,6 +217,14 @@ pub fn run_pid1() -> i32 {
             let _ = crate::dhcp::linux_add_default_route(&iface, std::net::Ipv4Addr::new(10, 0, 2, 2));
             let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
             ip = Some("10.0.2.15".into());
+        }
+    }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
+    if ip.is_none() {
+        if let Some(iface) = crate::dhcp::detect_iface() {
+            if crate::dhcp::bsd_iface_setup(&iface, std::net::Ipv4Addr::new(10, 0, 2, 15), std::net::Ipv4Addr::new(255, 255, 255, 0), std::net::Ipv4Addr::new(10, 0, 2, 2)) {
+                ip = Some("10.0.2.15".into());
+            }
         }
     }
     log(&format!("network ip={:?}", ip));
