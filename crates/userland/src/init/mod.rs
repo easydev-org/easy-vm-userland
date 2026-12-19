@@ -169,6 +169,27 @@ fn pseudo_fs_bsd() {
     make_dev_nodes();
 }
 
+
+/// fork()+execve() the agent directly (no std::process machinery). stdio: console if available,
+/// else /dev/null, else inherited. Returns the child pid.
+#[cfg(not(target_os = "linux"))]
+unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
+    let c_prog = std::ffi::CString::new(prog).unwrap();
+    let mut cargs: Vec<std::ffi::CString> = args.iter().map(|a| std::ffi::CString::new(*a).unwrap()).collect();
+    let mut ptrs: Vec<*const libc::c_char> = cargs.iter_mut().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    let env: [*const libc::c_char; 1] = [std::ptr::null()];
+    let pid = libc::fork();
+    if pid < 0 { return Err(std::io::Error::last_os_error()) }
+    if pid == 0 {
+        let con = libc::open(b"/dev/console\0".as_ptr() as *const libc::c_char, libc::O_RDWR);
+        if con >= 0 { for t in 0..3 { libc::dup2(con, t); } if con > 2 { libc::close(con); } }
+        libc::execve(c_prog.as_ptr(), ptrs.as_ptr(), env.as_ptr());
+        libc::_exit(127);
+    }
+    Ok(pid as u32)
+}
+
 fn start_agent() {
     if exists("/var/run/fileos-agent.pid") { return }
     let candidates = [
@@ -187,10 +208,21 @@ fn start_agent() {
                 cmd.stdout(std::process::Stdio::null());
                 cmd.stderr(std::process::Stdio::null());
             }
-            match cmd.spawn() {
-                Ok(child) => {
-                    let _ = std::fs::write("/var/run/fileos-agent.pid", child.id().to_string());
-                    log(&format!("agent started pid={} connect={}", child.id(), connect));
+            let spawned: Result<u32, std::io::Error> = match cmd.spawn() {
+                Ok(child) => Ok(child.id()),
+                Err(e) => {
+                    // PID1 with an unusual stdio setup (/dev/null absent, pid1 std fds closed) can
+                    // make std::process::Command fail; fall back to a raw fork+execve with stdio
+                    // pointed at /dev/console.
+                    log(&format!("std spawn failed ({}), trying fork+exec", e));
+                    unsafe { raw_spawn(c, &["easy-hypervisor-agent", "-connect", &connect]) }
+                }
+            };
+            match spawned {
+                Ok(pid) => {
+                    let _ = std::fs::create_dir_all("/var/run");
+                    let _ = std::fs::write("/var/run/fileos-agent.pid", pid.to_string());
+                    log(&format!("agent started pid={} connect={}", pid, connect));
                     return;
                 }
                 Err(e) => log(&format!("agent spawn failed: {}", e)),
