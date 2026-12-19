@@ -83,19 +83,27 @@ jobs:
             cp target/release/fileos-userland userland-freebsd-amd64
             ./userland-freebsd-amd64 os
 
-      - name: Build netbsd (cross, zig cc linker)
+      - name: Build in NetBSD VM
         if: ${{ matrix.os == 'netbsd' }}
-        run: |
-          set -eu
-          rustup target add x86_64-unknown-netbsd
-          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
-          tar xJf /tmp/zig.tar.xz -C /opt
-          ln -sf /opt/zig-x86_64-linux-0.17.1/zig /usr/local/bin/zig
-          export ZIG_TARGET=x86_64-netbsd
-          CARGO_TARGET_X86_64_UNKNOWN_NETBSD_LINKER="$PWD/scripts/zig-link.sh" \
-            cargo build --release --target x86_64-unknown-netbsd
-          cp target/x86_64-unknown-netbsd/release/fileos-userland userland-netbsd-amd64
-          file userland-netbsd-amd64
+        uses: vmactions/netbsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            for base in http://ftp.fr.netbsd.org/pub/pkgsrc/packages/NetBSD https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD http://ftp.jaist.ac.jp/pub/pkgsrc/packages/NetBSD; do
+              url="$base/$(uname -p)/$(uname -r)/All"
+              if ftp -o /dev/null -q 10 "$url/" >/dev/null 2>&1; then
+                export PKG_PATH="$url"
+                echo "using PKG_PATH=$PKG_PATH"
+                if pkg_add -f rust; then exit 0; fi
+              fi
+            done
+            exit 1
+          run: |
+            set -eu
+            cargo build --release
+            cp target/release/fileos-userland userland-netbsd-amd64
+            file userland-netbsd-amd64
+            ./userland-netbsd-amd64 os
 
       - name: Build in OpenBSD VM
         if: ${{ matrix.os == 'openbsd' }}
