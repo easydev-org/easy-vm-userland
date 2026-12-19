@@ -72,20 +72,10 @@ jobs:
       - name: Install zig
         run: |
           set -eu
-          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz || \
-            curl -fsSL https://ziglang.org/download/index.json -o /tmp/zig.json
-          if [ -f /tmp/zig.tar.xz ] && tar tf /tmp/zig.tar.xz >/dev/null 2>&1; then
-            tar xJf /tmp/zig.tar.xz -C /opt && ln -sf /opt/zig-x86_64-linux-0.17.1/zig /usr/local/bin/zig
-          else
-            python3 - <<'PY2'
-          import json
-          d=json.load(open('/tmp/zig.json'))
-          v=sorted([k for k in d if k!='master'], key=lambda x: [int(p) for p in x.split('.')])[-1]
-          print(d[v]['x86_64-linux']['tarball'])
-          PY2
-          fi
-          command -v zig || echo "zig missing; fallback to apt"
-          zig version || true
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o /tmp/zig.tar.xz
+          tar xJf /tmp/zig.tar.xz -C /opt
+          ln -sf /opt/zig-x86_64-linux-0.17.1/zig /usr/local/bin/zig
+          zig version
       - name: Build (NetBSD, zig linker)
         run: |
           set -eu
