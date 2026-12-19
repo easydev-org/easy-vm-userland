@@ -168,7 +168,47 @@ pub fn detect_iface() -> Option<String> {
     if let Ok(out) = std::process::Command::new("dladm").arg("show-phys").arg("-p").arg("-o").arg("link").output() {
         for l in String::from_utf8_lossy(&out.stdout).lines() { let l = l.trim(); if !l.is_empty() { return Some(l.to_string()) } }
     }
+    // libc getifaddrs (works regardless of whether `ifconfig`/`dladm` exists on a scratch root)
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(name) = iface_from_getifaddrs() { return Some(name) }
+    }
     None
+}
+
+/// First non-loopback UP interface via getifaddrs(3). Used on BSD/illumos/Solaris scratch roots
+/// where no `ifconfig`/`dladm` binary exists.
+#[cfg(not(target_os = "linux"))]
+fn iface_from_getifaddrs() -> Option<String> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 { return None }
+    let mut p = list;
+    let mut found: Option<String> = None;
+    unsafe {
+        while !p.is_null() {
+            let ifa = &*p;
+            if ifa.ifa_name.is_null() { p = ifa.ifa_next; continue }
+            let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().to_string();
+            if name != "lo0" && name != "lo" {
+                let flags = ifa.ifa_flags as u64;
+                let up = flags & (libc::IFF_UP as u64) != 0;
+                let loopback = flags & (libc::IFF_LOOPBACK as u64) != 0;
+                // has an AF_LINK or AF_INET address?
+                let mut has_addr = false;
+                if !ifa.ifa_addr.is_null() {
+                    let fam = (*(ifa.ifa_addr as *const libc::sockaddr)).sa_family as i32;
+                    has_addr = fam == libc::AF_INET || fam == libc::AF_LINK;
+                }
+                if up && !loopback && has_addr {
+                    found = Some(name.clone());
+                    break;
+                }
+            }
+            p = ifa.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    found
 }
 
 /// Bring an interface up and (optionally) assign an IPv4 address via raw ioctls (no `ip` helper).
