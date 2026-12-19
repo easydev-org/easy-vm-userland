@@ -1,11 +1,36 @@
+#![cfg_attr(target_os = "netbsd", no_main)]
 use std::ffi::CString;
 
 fn basename(s: &str) -> &str {
     s.rsplit('/').next().unwrap_or(s)
 }
 
-fn main() {
+#[cfg(target_os = "netbsd")]
+static ARGV: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "netbsd")]
+#[no_mangle]
+pub extern "C" fn main(argc: libc::c_int, argv: *const *const libc::c_char, _envp: *const *const libc::c_char) -> libc::c_int {
+    // NetBSD PID1: the kernel execs init directly with a bare environment; rustc's standard
+    // crt0 startup path exits before main under that condition. Entering via a plain C main
+    // (no_main) works; std::env::args() is empty here, so read argv ourselves.
+    let mut v = Vec::new();
+    unsafe {
+        for i in 0..argc.max(0) as isize {
+            let p = *argv.offset(i);
+            if p.is_null() { break }
+            v.push(std::ffi::CStr::from_ptr(p).to_string_lossy().to_string());
+        }
+    }
+    let _ = ARGV.set(v);
+    real_main()
+}
+
+fn real_main() -> i32 {
     // Re-exec as ourselves with argv[0]="sh" when started as */sh (single binary build).
+    #[cfg(target_os = "netbsd")]
+    let args: Vec<String> = ARGV.get().cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| std::env::args().collect());
+    #[cfg(not(target_os = "netbsd"))]
     let args: Vec<String> = std::env::args().collect();
     let argv0 = if args.is_empty() { String::new() } else { basename(&args[0]).to_string() };
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
@@ -71,6 +96,9 @@ fn main() {
     };
     std::process::exit(code);
 }
+
+#[cfg(not(target_os = "netbsd"))]
+fn main() { std::process::exit(real_main()); }
 
 #[allow(dead_code)]
 fn _unused() { let _ = CString::new(""); }

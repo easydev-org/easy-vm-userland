@@ -180,9 +180,13 @@ fn start_agent() {
             let connect = std::env::var("EASYFSMOD_AGENT_CONNECT").unwrap_or_else(|_| "10.0.2.2:47590".into());
             let mut cmd = std::process::Command::new(c);
             cmd.args(["-connect", &connect]);
-            cmd.stdin(std::process::Stdio::null());
-            cmd.stdout(std::process::Stdio::null());
-            cmd.stderr(std::process::Stdio::null());
+            // a scratch root's /dev may briefly lack null (tmpfs just mounted): only redirect to
+            // /dev/null when it exists, else inherit (console).
+            if exists("/dev/null") {
+                cmd.stdin(std::process::Stdio::null());
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
             match cmd.spawn() {
                 Ok(child) => {
                     let _ = std::fs::write("/var/run/fileos-agent.pid", child.id().to_string());
