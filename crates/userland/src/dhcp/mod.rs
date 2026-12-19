@@ -331,74 +331,97 @@ fn linux_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
 }
 
 /// Configure an interface on BSDs with raw ioctls (works with no `ifconfig` binary on a scratch
-/// root). Returns Err(step) naming the failing ioctl for diagnostics.
+/// root). ioctl numbers and struct sizes differ per OS (taken from each OS's <sys/sockio.h> and
+/// <net/if.h>); see the constants below. Returns Err(step) naming the failing ioctl.
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
 pub fn bsd_iface_setup(iface: &str, ip: Ipv4Addr, mask: Ipv4Addr, gw: Ipv4Addr) -> Result<(), String> {
-    let _ = gw;
+    // per-OS ioctl numbers (from <sys/sockio.h>)
+    #[cfg(target_os = "freebsd")]
+    const SIOCGIFFLAGS: libc::c_ulong = 0xc0206911;
+    #[cfg(target_os = "freebsd")]
+    const SIOCSIFFLAGS: libc::c_ulong = 0x80206910;
+    #[cfg(target_os = "freebsd")]
+    const SIOCSIFADDR: libc::c_ulong = 0x8020690c;
+    #[cfg(target_os = "freebsd")]
+    const SIOCSIFNETMASK: libc::c_ulong = 0x80206916;
+    #[cfg(target_os = "netbsd")]
+    const SIOCGIFFLAGS: libc::c_ulong = 0xc0906911;
+    #[cfg(target_os = "netbsd")]
+    const SIOCSIFFLAGS: libc::c_ulong = 0x80906910;
+    #[cfg(target_os = "netbsd")]
+    const SIOCSIFADDR: libc::c_ulong = 0x8090690c;
+    #[cfg(target_os = "netbsd")]
+    const SIOCSIFNETMASK: libc::c_ulong = 0x80906916;
+    #[cfg(any(target_os = "openbsd", target_os = "dragonfly"))]
+    const SIOCGIFFLAGS: libc::c_ulong = 0xc0206911;
+    #[cfg(any(target_os = "openbsd", target_os = "dragonfly"))]
+    const SIOCSIFFLAGS: libc::c_ulong = 0x80206910;
+    #[cfg(any(target_os = "openbsd", target_os = "dragonfly"))]
+    const SIOCSIFADDR: libc::c_ulong = 0x8020690c;
+    #[cfg(any(target_os = "openbsd", target_os = "dragonfly"))]
+    const SIOCSIFNETMASK: libc::c_ulong = 0x80206916;
+    #[cfg(target_os = "freebsd")]
+    const SIOCAIFADDR: libc::c_ulong = 0x8044692b;
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+    const SIOCAIFADDR: libc::c_ulong = 0x8040691a;
+
+    // struct ifreq is 32 bytes on FreeBSD/OpenBSD/DragonFly, 144 bytes on NetBSD (big union)
+    #[repr(C)] struct Ifreq { name: [u8; 16], _pad: [u8; 128], flags: libc::c_short }
+    // keep a raw buffer big enough for any OS's ifreq/ifaliasreq; fill the leading fields by hand
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
     if fd < 0 { return Err(format!("socket: {}", io::Error::last_os_error())) }
-    #[repr(C)] struct Ifreq { name: [u8; 16], addr: libc::sockaddr }
-    fn zeroed_ifreq(iface: &str) -> Ifreq {
-        let mut ifr: Ifreq = unsafe { std::mem::zeroed() };
+    fn zeroed(len: usize) -> Vec<u8> { vec![0u8; len] }
+    fn put_name(buf: &mut [u8], iface: &str) {
         let n = iface.len().min(15);
-        ifr.name[..n].copy_from_slice(&iface.as_bytes()[..n]);
-        ifr
+        buf[..n].copy_from_slice(&iface.as_bytes()[..n]);
     }
-    const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
-    const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
-    let mut ifr = zeroed_ifreq(iface);
-    if unsafe { libc::ioctl(fd, SIOCGIFFLAGS as _, &mut ifr) } != 0 {
+    fn put_sin(buf: &mut [u8], off: usize, a: Ipv4Addr) {
+        // struct sockaddr_in on all BSDs: len(1), family(1), port(2), addr(4), zero(8)
+        unsafe {
+            let sin = buf.as_mut_ptr().add(off) as *mut libc::sockaddr_in;
+            (*sin).sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
+            (*sin).sin_addr.s_addr = u32::from_ne_bytes(a.octets());
+        }
+    }
+    // flags: siocgifflags / siocsifflags
+    let mut ifr = zeroed(144);
+    put_name(&mut ifr, iface);
+    if unsafe { libc::ioctl(fd, SIOCGIFFLAGS as _, ifr.as_mut_ptr()) } != 0 {
         let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
         return Err(format!("SIOCGIFFLAGS: {}", e));
     }
-    let flags_ptr = &mut ifr.addr as *mut libc::sockaddr as *mut libc::c_short;
-    unsafe { *flags_ptr |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short; }
-    if unsafe { libc::ioctl(fd, SIOCSIFFLAGS as _, &ifr) } != 0 {
+    // ifr_flags is at offset 16 on all BSDs (after ifr_name[16])
+    let flags = unsafe { *(ifr.as_ptr().add(16) as *const libc::c_short) };
+    let nf = flags | (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+    unsafe { *(ifr.as_mut_ptr().add(16) as *mut libc::c_short) = nf; }
+    if unsafe { libc::ioctl(fd, SIOCSIFFLAGS as _, ifr.as_ptr()) } != 0 {
         let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
         return Err(format!("SIOCSIFFLAGS: {}", e));
     }
-    #[cfg(target_os = "freebsd")]
-    {
-        #[repr(C)] struct Ifaliasreq { name: [u8; 16], addr: libc::sockaddr, broad: libc::sockaddr, mask: libc::sockaddr }
-        let mut ar: Ifaliasreq = unsafe { std::mem::zeroed() };
-        let n = iface.len().min(15);
-        ar.name[..n].copy_from_slice(&iface.as_bytes()[..n]);
-        let bc = Ipv4Addr::from(u32::from(ip) | !u32::from(mask));
-        for (slot, a) in [(&mut ar.addr, ip), (&mut ar.broad, bc), (&mut ar.mask, mask)] {
-            let sin = slot as *mut libc::sockaddr as *mut libc::sockaddr_in;
-            unsafe {
-                (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
-                (*sin).sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-                (*sin).sin_addr.s_addr = u32::from_ne_bytes(a.octets());
-            }
+    // address: prefer SIOCAIFADDR where the OS has it (FreeBSD, NetBSD, OpenBSD, DragonFly).
+    let mut ar = zeroed(144);
+    put_name(&mut ar, iface);
+    let bc = Ipv4Addr::from(u32::from(ip) | !u32::from(mask));
+    put_sin(&mut ar, 16, ip);
+    put_sin(&mut ar, 32, bc);
+    put_sin(&mut ar, 48, mask);
+    if unsafe { libc::ioctl(fd, SIOCAIFADDR as _, ar.as_ptr()) } != 0 {
+        let e = io::Error::last_os_error();
+        // fall back to SIOCSIFADDR + SIOCSIFNETMASK (works on NetBSD/OpenBSD/DragonFly too)
+        let mut a1 = zeroed(144);
+        put_name(&mut a1, iface);
+        put_sin(&mut a1, 16, ip);
+        if unsafe { libc::ioctl(fd, SIOCSIFADDR as _, a1.as_ptr()) } != 0 {
+            let e2 = io::Error::last_os_error(); unsafe { libc::close(fd) };
+            return Err(format!("SIOCAIFADDR: {}; SIOCSIFADDR: {}", e, e2));
         }
-        const SIOCAIFADDR: libc::c_ulong = 0x8040691a;
-        if unsafe { libc::ioctl(fd, SIOCAIFADDR as _, &ar) } != 0 {
-            let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
-            return Err(format!("SIOCAIFADDR: {}", e));
-        }
-    }
-    #[cfg(not(target_os = "freebsd"))]
-    {
-        let fill_sin = |ifr: &mut Ifreq, a: Ipv4Addr| {
-            let sin = &mut ifr.addr as *mut libc::sockaddr as *mut libc::sockaddr_in;
-            unsafe {
-                (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
-                (*sin).sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-                (*sin).sin_addr.s_addr = u32::from_ne_bytes(a.octets());
-            }
-        };
-        let mut ifr2 = zeroed_ifreq(iface);
-        fill_sin(&mut ifr2, ip);
-        if unsafe { libc::ioctl(fd, 0x8916 as _, &ifr2) } != 0 {
-            let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
-            return Err(format!("SIOCSIFADDR: {}", e));
-        }
-        let mut ifr3 = zeroed_ifreq(iface);
-        fill_sin(&mut ifr3, mask);
-        if unsafe { libc::ioctl(fd, 0x891c as _, &ifr3) } != 0 {
-            let e = io::Error::last_os_error(); unsafe { libc::close(fd) };
-            return Err(format!("SIOCSIFNETMASK: {}", e));
+        let mut a2 = zeroed(144);
+        put_name(&mut a2, iface);
+        put_sin(&mut a2, 16, mask);
+        if unsafe { libc::ioctl(fd, SIOCSIFNETMASK as _, a2.as_ptr()) } != 0 {
+            let e2 = io::Error::last_os_error(); unsafe { libc::close(fd) };
+            return Err(format!("SIOCSIFNETMASK: {}", e2));
         }
     }
     unsafe { libc::close(fd) };
