@@ -113,9 +113,9 @@ jobs:
           usesh: true
           prepare: pkg_add rust || true
           run: |
-            # Fully static link: the trimmed FileOS OpenBSD disk has no libc++abi.so.9.0
-            # and we don't want any shared-lib surprises on the minimal root.
-            RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
+            # Link libc++abi statically: the trimmed FileOS OpenBSD disk has no libc++abi.so.9.0
+            # (scripts/openbsd-link.sh replaces the dynamic -lc++abi with base's libc++abi.a).
+            RUSTFLAGS="-C linker=$PWD/scripts/openbsd-link.sh" cargo build --release
             cp target/release/fileos-userland userland-openbsd-amd64
             readelf -d userland-openbsd-amd64 | grep NEEDED || true
             ./userland-openbsd-amd64 os
