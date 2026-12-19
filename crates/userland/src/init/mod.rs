@@ -175,8 +175,10 @@ fn start_shell_if_requested() {
 
 /// Full PID-1 init (Linux).
 pub fn run_pid1() -> i32 {
+    log("pid1 enter");
     #[cfg(not(target_os = "linux"))]
     pseudo_fs_bsd();
+    log("pid1 after pseudo_fs");
     #[cfg(target_os = "linux")]
     {
         // a read-only squashfs/erofs/ext4 root gets an overlayfs on tmpfs so /etc, /var, /root are writable

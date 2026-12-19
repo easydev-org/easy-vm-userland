@@ -182,12 +182,12 @@ jobs:
           name: e2e-userland-${{ matrix.os }}-bin
           path: .
 
-      - name: Install test deps + easyfsmod harness
+      - name: Install test deps + easy-vm-filemod harness
         run: |
           set -eu
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils zstd ovmf socat
-          python3 -m pip install --quiet "git+https://github.com/easydev-org/easyfsmod.git@main"
+          python3 -m pip install --quiet "git+https://github.com/easydev-org/easy-vm-filemod.git@main"
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
           sudo chmod 666 /dev/kvm
 
@@ -203,20 +203,20 @@ jobs:
           osname = os.environ["OSNAME"]
           d = pathlib.Path("/tmp/e2e") / osname
           d.mkdir(parents=True, exist_ok=True)
-          # pull the FileOS appliance disk from ghcr (easyfsmod:fileos-<os>-app)
+          # pull the FileOS appliance disk from ghcr (easy-vm-filemod:disk-<os>)
           def get(url, headers):
               return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=300).read()
           tok = os.environ.get("GITHUB_TOKEN", "")
-          t = json.loads(get("https://ghcr.io/token?scope=repository:easydev-org/easyfsmod:pull",
+          t = json.loads(get("https://ghcr.io/token?scope=repository:easydev-org/easy-vm-filemod:pull",
                              {"Authorization": "Bearer %s" % tok}))
           tk = t["token"]
           H = {"Authorization": "Bearer %s" % tk, "Accept": "application/vnd.oci.image.manifest.v1+json"}
-          man = json.loads(get("https://ghcr.io/v2/easydev-org/easyfsmod/manifests/fileos-%s-app" % osname, H))
+          man = json.loads(get("https://ghcr.io/v2/easydev-org/easy-vm-filemod/manifests/disk-%s" % osname, H))
           ld = man["layers"][0]["digest"]
           blob = d / "img.zst"
           if not (d / "disk.raw").exists():
               with urllib.request.urlopen(urllib.request.Request(
-                   "https://ghcr.io/v2/easydev-org/easyfsmod/blobs/%s" % ld,
+                   "https://ghcr.io/v2/easydev-org/easy-vm-filemod/blobs/%s" % ld,
                    headers={"Authorization": "Bearer %s" % tk}), timeout=1200) as r, open(blob, "wb") as f:
                   while True:
                       b = r.read(1 << 20)
@@ -226,7 +226,7 @@ jobs:
               subprocess.run(["zstd", "-d", "-q", "-f", "--sparse", str(blob), "-o", str(raw)], check=True)
               blob.unlink(missing_ok=True)
           raw = d / "disk.raw"
-          from easyfsmod.launch import Appliance
+          from fileos.launch import Appliance
           usbc = "usb-ehci" if osname in ("dragonfly", "solaris") else "qemu-xhci"
           work = d / "run"; work.mkdir(parents=True, exist_ok=True)
           a = Appliance(work, kernel=None, appliance_disk=str(raw), target=None,
