@@ -12,7 +12,7 @@ fn main() {
 
     let code = match argv0.as_str() {
         "sh" | "ash" | "bash" => fileos_userland::shell::shell_main(&rest),
-        "userland" | "fileos-userland" | "init" | "fileos-init" => {
+        _ if argv0 == "userland" || argv0 == "fileos-userland" || argv0.starts_with("userland-") || argv0 == "fileos-init" || argv0 == "userland_host" => {
             if rest.first().map(|s| s == "shell" || s == "sh").unwrap_or(false) {
                 fileos_userland::shell::shell_main(&rest[1..])
             } else if rest.first().map(|s| s == "init").unwrap_or(false) {
@@ -52,6 +52,13 @@ fn main() {
             // helper: exec agent if present (not needed normally)
             eprintln!("fileos-userland: not the agent");
             127
+        }
+        "init" => {
+            if rest.iter().any(|a| a == "--starter") || fileos_userland::os::pid() != 1 {
+                fileos_userland::init::run_starter()
+            } else {
+                fileos_userland::init::run_pid1()
+            }
         }
         other => fileos_userland::applets::run(other, &rest),
     };
