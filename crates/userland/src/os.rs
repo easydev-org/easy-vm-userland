@@ -64,10 +64,7 @@ pub fn hostname() -> String {
 pub fn sethostname(name: &str) -> io::Result<()> {
     // `sethostname` is available in libc on Linux/BSD; on illumos/Solaris it is `sethostname`
     // (libc) as well.
-    #[cfg(target_os = "linux")]
-    let r = unsafe { libc::sethostname(name.as_ptr() as *const libc::c_char, name.len()) };
-    #[cfg(not(target_os = "linux"))]
-    let r = unsafe { libc::sethostname(name.as_ptr() as *const libc::c_char, name.len() as libc::c_int) };
+    let r = unsafe { crate::sys::sethostname(name.as_ptr() as *const libc::c_char, name.len()) };
     if r != 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -87,7 +84,7 @@ pub fn do_reboot(mode: u32) -> io::Result<()> {
         let how: libc::c_int = match mode { 0 => 0, 2 => 0x20, _ => 0x0f };
         #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
         let how: libc::c_int = match mode { 0 => 0, 2 => 0x00000004, _ => 0x00000010 };
-        let r = unsafe { libc::reboot(how) };
+        let r = unsafe { crate::sys::reboot(how) };
         if r != 0 {
             return Err(io::Error::last_os_error());
         }

@@ -304,7 +304,7 @@ fn bsd_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
         }
         if lease_res.is_some() { break }
     }
-    unsafe { libc::close(bpffd) }
+    unsafe { libc::close(bpffd); }
     lease_res.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no DHCP ack (bpf)"))
 }
 

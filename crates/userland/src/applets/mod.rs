@@ -1064,7 +1064,7 @@ fn app_mknod(args: &[String]) -> i32 {
     let mode: u32 = if rest[1] == "c" { libc::S_IFCHR as u32 } else { libc::S_IFBLK as u32 } | 0o660;
     let major: u32 = rest[2].parse().unwrap_or(0);
     let minor: u32 = rest[3].parse().unwrap_or(0);
-    let dev = libc::makedev(major, minor);
+    let dev = crate::sys::makedev(major, minor) as libc::dev_t;
     let c = match crate::os::cstr(rest[0]) { Ok(c) => c, Err(_) => return 1 };
     let r = unsafe { libc::mknod(c.as_ptr(), mode as libc::mode_t, dev) };
     if r != 0 { eprintln!("mknod: {}: {}", rest[0], io::Error::last_os_error()); return 1 }

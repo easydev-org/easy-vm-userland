@@ -31,12 +31,7 @@ fn mount_try(src: &str, tgt: &str, fstype: &str) {
     if let Ok(m) = std::fs::read_to_string("/proc/mounts") {
         if m.lines().any(|l| l.split_whitespace().nth(1) == Some(tgt)) { return }
     }
-    let c_src = crate::os::cstr(src);
-    let c_tgt = crate::os::cstr(tgt);
-    let c_fs = crate::os::cstr(fstype);
-    if let (Ok(s), Ok(t), Ok(f)) = (c_src, c_tgt, c_fs) {
-        unsafe { libc::mount(s.as_ptr(), t.as_ptr(), f.as_ptr(), 0, std::ptr::null()) };
-    }
+    unsafe { crate::sys::mount(src, tgt, fstype); }
 }
 
 fn make_dev_nodes() {
@@ -54,10 +49,10 @@ fn make_dev_nodes() {
         let p = format!("/dev/{}", name);
         if exists(&p) { continue }
         if let Ok(c) = crate::os::cstr(&p) {
-            let dev = libc::makedev(*major, *minor) as libc::dev_t;
+            let dev = crate::sys::makedev(*major, *minor) as libc::dev_t;
             let is_blk = name.starts_with("loop") && *name != "loop-control";
-            let kind = if is_blk { libc::S_IFBLK } else { libc::S_IFCHR };
-            unsafe { libc::mknod(c.as_ptr(), kind | *mode, dev) };
+            let kind = if is_blk { libc::S_IFBLK as u32 } else { libc::S_IFCHR as u32 };
+            unsafe { libc::mknod(c.as_ptr(), (kind | *mode) as libc::mode_t, dev as libc::dev_t) };
         }
     }
 }

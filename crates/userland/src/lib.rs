@@ -8,3 +8,4 @@ pub mod dhcp;
 pub mod init;
 pub mod os;
 pub mod shell;
+pub mod sys;
