@@ -184,7 +184,6 @@ fn pseudo_fs_bsd() {
 
 /// fork()+execve() the agent directly (no std::process machinery). stdio: console if available.
 /// Used on BSD/Solaris PID-1 where std::process can fail or when stdio is not set up.
-#[cfg(not(target_os = "linux"))]
 unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
     let c_prog = std::ffi::CString::new(prog).unwrap();
     let mut cargs: Vec<std::ffi::CString> = args.iter().map(|a| std::ffi::CString::new(*a).unwrap()).collect();
