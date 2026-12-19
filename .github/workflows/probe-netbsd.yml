@@ -7,21 +7,31 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Probe NetBSD VM network
+      - name: Probe NetBSD pkg_add mirrors
         uses: vmactions/netbsd-vm@v1
         with:
           sync: tar
           prepare: |
-            echo "== pkg_install.conf"; cat /etc/pkg_install.conf || true
-            echo "== resolv"; cat /etc/resolv.conf || true
-            echo "== ifconfig"; ifconfig -a | head -30 || true
-            echo "== route"; netstat -rn | head || true
-            echo "== env"; env | grep -i proxy || true
-            for u in https://cdn.netbsd.org/pub/pkgsrc/ https://ftp.netbsd.org/pub/pkgsrc/ https://ftp.fr.netbsd.org/pub/pkgsrc/ http://ftp.fr.netbsd.org/pub/pkgsrc/ https://ftp.allbsd.org/pub/pkgsrc/ http://ftp.jaist.ac.jp/pub/pkgsrc/ https://static.rust-lang.org/dist/channel-rust-stable.toml https://github.com https://crates.io https://pkgsrc.joyent.com/ https://mirror.clarkson.edu/pub/NetBSD/ ; do
+            echo "== exact urls"
+            for u in \
+              https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/11.1/All/ \
+              https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/11.1/ \
+              https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/ \
+              http://ftp.fr.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/11.1/All/ \
+              http://ftp.fr.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/ \
+              http://ftp.jaist.ac.jp/pub/pkgsrc/packages/NetBSD/x86_64/11.1/All/ \
+              http://ftp.jaist.ac.jp/pub/pkgsrc/packages/NetBSD/x86_64/ \
+              https://ftp.allbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/11.1/All/ \
+              https://ftp.allbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/ ; do
               printf '%s -> ' "$u"; ftp -o /dev/null -q 8 "$u" >/dev/null 2>&1 && echo OK || echo FAIL
             done
-            echo "== dns"; host cdn.netbsd.org 2>&1 | head -3 || true
-            echo "== pkg_add test"; export PKG_PATH="https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/11.1/All"; pkg_add -V 2>&1 | head -2
+            echo "== listings"
+            for m in http://ftp.fr.netbsd.org http://ftp.jaist.ac.jp https://ftp.allbsd.org; do
+              echo "--- $m"; ftp -o - -q 10 "$m/pub/pkgsrc/packages/NetBSD/x86_64/" 2>&1 | grep -oE '2026Q[0-9]|11\.1' | sort -u | tr '\n' ' '; echo
+            done
+            echo "== try rust via ftp.fr http"
+            export PKG_PATH="http://ftp.fr.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/11.1/All/"
+            pkg_add -f rust 2>&1 | tail -5 || true
+            which cargo rustc || true
           run: |
             echo RUN_OK
-            uname -a
