@@ -72,7 +72,7 @@ jobs:
           usesh: true
           prepare: |
             export PKG_PATH="https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/$(uname -p)/$(uname -r)/All"
-            pkg_add rust || true
+            pkg_add -f rust || true
           run: |
             cargo build --release || echo "::error::netbsd build failed"
             cp target/release/fileos-userland userland-netbsd-amd64
