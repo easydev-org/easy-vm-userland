@@ -357,6 +357,14 @@ fn pseudo_fs_bsd() {
             log(&format!("mount tmpfs on /etc/svc/volatile failed: {}", std::io::Error::last_os_error()));
         }
         let _ = std::fs::create_dir_all("/etc/svc/volatile/dladm");
+        // Solaris binaries (dlmgmtd/ipmgmtd/libscf) use /system/volatile (normally a symlink to
+        // /etc/svc/volatile, which Joliet cannot represent): overlay it too and mirror the dirs.
+        let _ = std::fs::create_dir_all("/system/volatile");
+        if unsafe { crate::sys::mount_tmpfs_overlay("/system/volatile") } != 0 {
+            log(&format!("mount tmpfs on /system/volatile failed: {}", std::io::Error::last_os_error()));
+        }
+        let _ = std::fs::create_dir_all("/system/volatile/dladm");
+        let _ = std::fs::create_dir_all("/system/volatile/ipadm");
         let _ = std::fs::create_dir_all("/etc/dladm");
         if unsafe { crate::sys::mount_tmpfs_overlay("/etc/dladm") } != 0 {
             log(&format!("mount tmpfs on /etc/dladm failed: {}", std::io::Error::last_os_error()));
@@ -689,11 +697,11 @@ pub fn run_pid1() -> i32 {
                 Err(e) => log(&format!("dlmgmtd spawn failed: {}", e)),
             }
             for i in 0..40 {
-                if exists("/etc/svc/volatile/dladm/dlmgmt_door") { break }
+                if exists("/etc/svc/volatile/dladm/dlmgmt_door") || exists("/system/volatile/dladm/dlmgmt_door") { break }
                 if i == 20 { log("waiting for dlmgmtd door"); }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            log(&format!("dlmgmtd door={}", exists("/etc/svc/volatile/dladm/dlmgmt_door")));
+            log(&format!("dlmgmtd door={} /system/volatile={}", exists("/etc/svc/volatile/dladm/dlmgmt_door"), exists("/system/volatile/dladm/dlmgmt_door")));
         }
         // ipmgmtd owns the network configuration database and its door (/etc/svc/volatile/
         // ipadm/ipmgmt_door); ipadm(8) reports "Object not found" for every operation without it.
@@ -719,11 +727,11 @@ pub fn run_pid1() -> i32 {
                 Err(e) => log(&format!("ipmgmtd spawn failed: {}", e)),
             }
             for i in 0..40 {
-                if exists("/etc/svc/volatile/ipadm/ipmgmt_door") { break }
+                if exists("/etc/svc/volatile/ipadm/ipmgmt_door") || exists("/system/volatile/ipadm/ipmgmt_door") { break }
                 if i == 20 { log("waiting for ipmgmtd door"); }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            log(&format!("ipmgmtd door={}", exists("/etc/svc/volatile/ipadm/ipmgmt_door")));
+            log(&format!("ipmgmtd door={} /system/volatile={}", exists("/etc/svc/volatile/ipadm/ipmgmt_door"), exists("/system/volatile/ipadm/ipmgmt_door")));
         }
         // Diagnostics: verify the name service databases are readable and resolvable (Solaris
         // ifconfig/devfsadm need getpwnam("root") + chkauthattr()).
