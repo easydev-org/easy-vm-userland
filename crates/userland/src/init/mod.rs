@@ -695,19 +695,19 @@ pub fn run_pid1() -> i32 {
                     libc::_exit(127);
                 } else if pid > 0 { Ok(pid as u32) } else { Err(std::io::Error::last_os_error()) }
             };
-            match started {
-                Ok(pid) => log(&format!("dlmgmtd started pid={}", pid)),
-                Err(e) => log(&format!("dlmgmtd spawn failed: {}", e)),
-            }
             let mut st: libc::c_int = 0;
-            if let Ok(pid) = started {
-                for i in 0..40 {
-                    if exists("/etc/svc/volatile/dladm/dlmgmt_door") || exists("/system/volatile/dladm/dlmgmt_door") { break }
-                    if i == 20 { log("waiting for dlmgmtd door"); }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+            match started {
+                Ok(pid) => {
+                    log(&format!("dlmgmtd started pid={}", pid));
+                    for i in 0..40 {
+                        if exists("/etc/svc/volatile/dladm/dlmgmt_door") || exists("/system/volatile/dladm/dlmgmt_door") { break }
+                        if i == 20 { log("waiting for dlmgmtd door"); }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    let r = unsafe { libc::waitpid(pid as i32, &mut st as *mut libc::c_int, libc::WNOHANG) };
+                    log(&format!("dlmgmtd waitpid={} st={}", r, st));
                 }
-                let r = unsafe { libc::waitpid(pid as i32, &mut st as *mut libc::c_int, libc::WNOHANG) };
-                log(&format!("dlmgmtd waitpid={} st={}", r, st));
+                Err(e) => log(&format!("dlmgmtd spawn failed: {}", e)),
             }
             log(&format!("dlmgmtd door={} /system/volatile={} log={}", exists("/etc/svc/volatile/dladm/dlmgmt_door"), exists("/system/volatile/dladm/dlmgmt_door"), std::fs::read_to_string("/tmp/dlmgmtd.log").unwrap_or_default().replace('\n', " | ")));
         }
