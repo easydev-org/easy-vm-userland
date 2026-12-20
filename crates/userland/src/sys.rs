@@ -188,6 +188,8 @@ pub unsafe fn sockconfig_add_inet() {
         (26, 1, 0, "udp"), (26, 1, 17, "udp"),
         (2, 4, 0, "icmp"), (26, 4, 0, "icmp"),
         (1, 2, 0, "/dev/ticotsord"), (1, 6, 0, "/dev/ticotsord"), (1, 1, 0, "/dev/ticlts"),
+        // PF_ROUTE (24) SOCK_RAW rts: needed by route(8)/dhcpagent for the default route
+        (24, 4, 0, "rts"),
     ];
     for (fam, ty, proto, path) in entries {
         let c = std::ffi::CString::new(*path).unwrap();
