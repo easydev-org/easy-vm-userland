@@ -725,7 +725,13 @@ pub fn run_pid1() -> i32 {
             }
             log(&format!("ipmgmtd door={}", exists("/etc/svc/volatile/ipadm/ipmgmt_door")));
         }
-        let iface = crate::dhcp::detect_iface().unwrap_or_else(|| "vioif0".to_string());
+        // illumos scratch uses virtio-net (vioif0); Solaris 11.4 has no virtio-net driver and
+        // uses e1000 (e1000g0) instead.
+        #[cfg(target_os = "illumos")]
+        let default_iface = "vioif0";
+        #[cfg(target_os = "solaris")]
+        let default_iface = "e1000g0";
+        let iface = crate::dhcp::detect_iface().unwrap_or_else(|| default_iface.to_string());
         log(&format!("illumos iface={}", iface));
         // Open /dev/dld first: this loads the dld (datalink) module and triggers MAC device
         // attach (vioif0), which devfs then exposes as openable under /dev/net/vioif0.
