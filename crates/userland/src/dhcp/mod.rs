@@ -598,6 +598,8 @@ fn native_dhcp(iface: &str) -> io::Result<()> {
         // read-only ISO root), then DHCP, falling back to the slirp static address.
         let addr = format!("{}/v4", iface);
         let _ = std::process::Command::new("/sbin/ipadm").args(["create-if", "-t", iface]).status();
+        #[cfg(target_os = "solaris")]
+        { let _ = std::process::Command::new("/sbin/ipadm").args(["create-ip", "-t", iface]).status(); }
         let ok = std::process::Command::new("/sbin/ipadm")
             .args(["create-addr", "-t", "-T", "dhcp", &addr]).status()
             .map(|s| s.success()).unwrap_or(false);
@@ -665,6 +667,8 @@ pub fn apply(iface: &str, lease: &Lease) -> io::Result<()> {
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
         let _ = std::process::Command::new("/sbin/ipadm").args(["create-if", iface]).status();
+        #[cfg(target_os = "solaris")]
+        { let _ = std::process::Command::new("/sbin/ipadm").args(["create-ip", iface]).status(); }
         let _ = std::process::Command::new("/sbin/ipadm").args(["create-addr", "-T", "static", "-a", &format!("{}/{}", lease.ip, prefix(lease.mask)), &format!("{}/v4", iface)]).status();
         if let Some(r) = lease.router {
             let _ = std::process::Command::new("/sbin/route").args(["add", "default", &r.to_string()]).status();
