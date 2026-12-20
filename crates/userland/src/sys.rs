@@ -79,13 +79,38 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
             struct MfsArgs { fspec: *const libc::c_char, export_info: ExportArgs,
                              base: *mut libc::c_void, size: libc::c_ulong }
             let fspec = b"swap\0";
-            // mfs_mount uses args->base/args->size as the userspace backing store (the kernel
-            // copyin/copyout's the filesystem image there, like native mount_mfs's mmap). A NULL
-            // base makes the very first superblock read fail with EFAULT.
+            // mfs_mount uses args->base/args->size as the userspace backing store: the kernel
+            // copyin/copyout's the FFS filesystem image there (like native mount_mfs's mmap).
+            // The buffer must already contain a valid newfs-formatted FFS2 image; a zero-filled
+            // or NULL base fails with EINVAL/EFAULT. FileOS ships a 16 MiB empty FFS2 template
+            // as a zero-run compressed chunk file (mfs.chunks) in the read-only root.
             let size: usize = 16 * 1024 * 1024;
             let base = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE,
                                   libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0);
             if base == libc::MAP_FAILED { return -1; }
+            let mut loaded = false;
+            for cand in ["/usr/share/fileos/mfs.chunks", "/etc/fileos/mfs.chunks"] {
+                if let Ok(data) = std::fs::read(cand) {
+                    if data.len() >= 4 {
+                        let n = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+                        let mut off = 4usize;
+                        let mut dst = 0usize;
+                        let mut ok = true;
+                        for _ in 0..n {
+                            if off + 8 > data.len() { ok = false; break; }
+                            let skip = u32::from_le_bytes([data[off], data[off+1], data[off+2], data[off+3]]) as usize;
+                            let len = u32::from_le_bytes([data[off+4], data[off+5], data[off+6], data[off+7]]) as usize;
+                            off += 8;
+                            dst += skip;
+                            if dst + len > size || off + len > data.len() { ok = false; break; }
+                            std::ptr::copy_nonoverlapping(data[off..].as_ptr(), (base as *mut u8).add(dst), len);
+                            dst += len; off += len;
+                        }
+                        if ok { loaded = true; break; }
+                    }
+                }
+            }
+            if !loaded { libc::munmap(base, size); return -1; }
             let mut args = MfsArgs { fspec: fspec.as_ptr() as *const libc::c_char,
                                      export_info: ExportArgs {
                                          ex_flags: 0, ex_root: 0,
