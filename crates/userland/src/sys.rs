@@ -121,7 +121,7 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
                                      size: size as libc::c_ulong };
             let r = mount(c_f.as_ptr(), c_t.as_ptr(), 0, &mut args as *mut MfsArgs as *const libc::c_void);
             if r != 0 { libc::munmap(base, size); }
-            r
+            return r;
         }
         mount(c_f.as_ptr(), c_t.as_ptr(), 0, c_s.as_ptr() as *const libc::c_void)
     }
