@@ -725,6 +725,17 @@ pub fn run_pid1() -> i32 {
             }
             log(&format!("ipmgmtd door={}", exists("/etc/svc/volatile/ipadm/ipmgmt_door")));
         }
+        // Diagnostics: verify the name service databases are readable and resolvable (Solaris
+        // ifconfig/devfsadm need getpwnam("root") + chkauthattr()).
+        for p in ["/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/user_attr",
+                  "/etc/user_attr.d/system:core-os", "/etc/security/auth_attr.d/system:core-os"] {
+            log(&format!("diag {} len={:?}", p, std::fs::read(p).map(|d| d.len()).map_err(|e| e.raw_os_error())));
+        }
+        unsafe {
+            let name = std::ffi::CString::new("root").unwrap();
+            let pw = libc::getpwnam(name.as_ptr());
+            log(&format!("diag getpwnam(root) => {}", !pw.is_null()));
+        }
         // illumos scratch uses virtio-net (vioif0); Solaris 11.4 has no virtio-net driver and
         // uses e1000 (e1000g0) instead.
         #[cfg(target_os = "illumos")]
