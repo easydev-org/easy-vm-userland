@@ -355,12 +355,26 @@ fn illumos_dev_nodes() {
     // device tree (net drivers attach when their /dev/net nodes are created), then explicitly
     // for the network class in case the first pass ran before the net modules were loaded.
     if exists("/usr/sbin/devfsadm") {
+        // std::process::Command cannot be used before devfsadm has created /dev/null (Command
+        // opens /dev/null for the child's stdin and returns ENOENT otherwise). fork+execve
+        // inherits our console fds 0..2, so run devfsadm that way and wait for it.
         for args in [&["-c", "net"][..], &["-i", "vioif"][..]] {
-            let out = std::process::Command::new("/usr/sbin/devfsadm").args(args).output();
-            match &out {
-                Ok(o) => log(&format!("devfsadm {:?}: {:?} out={} err={}", args, o.status,
-                    String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
-                Err(e) => log(&format!("devfsadm {:?} failed: {}", args, e)),
+            unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    let prog = std::ffi::CString::new("/usr/sbin/devfsadm").unwrap();
+                    let mut cargs: Vec<std::ffi::CString> = vec![prog.clone()];
+                    for a in args { cargs.push(std::ffi::CString::new(*a).unwrap()); }
+                    let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
+                    ptrs.push(std::ptr::null());
+                    let env: [*const libc::c_char; 1] = [std::ptr::null()];
+                    libc::execve(prog.as_ptr(), ptrs.as_ptr(), env.as_ptr());
+                    libc::_exit(127);
+                } else if pid > 0 {
+                    let mut st: libc::c_int = 0;
+                    libc::waitpid(pid, &mut st as *mut libc::c_int, 0);
+                    log(&format!("devfsadm {:?} exit={}", args, st));
+                }
             }
         }
     }
