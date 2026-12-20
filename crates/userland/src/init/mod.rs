@@ -324,6 +324,10 @@ fn pseudo_fs_bsd() {
         mount_try("tmpfs", "/tmp", "tmpfs");
         mount_try("tmpfs", "/var", "tmpfs");
         mount_try("tmpfs", "/root", "tmpfs");
+        // ctfs: dhcpagent is started by ipadm inside a process contract template
+        // (/system/contract/process/template), so ctfs must be mounted beforehand.
+        mount_try("ctfs", "/system/contract", "ctfs");
+        mount_try("proc", "/proc", "proc");
         // dlmgmtd keeps its door under /etc/svc/volatile/dladm and persists link attributes
         // in /etc/dladm: make both writable in RAM (carry the read-only datalink.conf over).
         let saved_dlconf = std::fs::read("/etc/dladm/datalink.conf").ok();
@@ -808,8 +812,10 @@ pub fn run_pid1() -> i32 {
         }
         let ok = out.map(|o| String::from_utf8_lossy(&o.stdout).contains("10.0.2.15")).unwrap_or(false);
         if !ok {
+            // The DHCP address object may still exist (disabled); use a separate static object.
+            let sobj = format!("{}/fileos", iface);
             let _ = std::process::Command::new("/sbin/ipadm")
-                .args(["create-addr", "-t", "-T", "static", "-a", "10.0.2.15/24", &addr]).status();
+                .args(["create-addr", "-t", "-T", "static", "-a", "10.0.2.15/24", &sobj]).status();
         }
         let _ = std::process::Command::new("/sbin/route").args(["add", "default", "10.0.2.2"]).status();
         ip = Some("10.0.2.15".into());
