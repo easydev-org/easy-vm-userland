@@ -335,6 +335,14 @@ fn pseudo_fs_bsd() {
                 log(&format!("modload {} => {}", m, r));
             }
         }
+        // The hsfs root's /system/contract and /proc directories are on a read-only FS; mounting
+        // the real ctfs/procfs onto the ISO directories fails (EINVAL) because hsfs root dirs
+        // have VNOMOUNT/read-only vnode flags. Overlay a fresh tmpfs (writable vnode) on each
+        // path first, then mount ctfs/procfs over it.
+        let _ = std::fs::create_dir_all("/system/contract");
+        let _ = std::fs::create_dir_all("/proc");
+        unsafe { crate::sys::mount_tmpfs_overlay("/system/contract"); }
+        unsafe { crate::sys::mount_tmpfs_overlay("/proc"); }
         mount_try("ctfs", "/system/contract", "ctfs");
         mount_try("proc", "/proc", "proc");
         // dlmgmtd keeps its door under /etc/svc/volatile/dladm and persists link attributes
