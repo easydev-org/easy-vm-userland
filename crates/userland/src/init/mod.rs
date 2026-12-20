@@ -752,10 +752,21 @@ pub fn run_pid1() -> i32 {
             exists("/dev/dld"),
             std::fs::read_dir("/dev/net").ok().map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()),
             std::fs::read_dir("/dev").ok().map(|r| r.flatten().take(40).map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>())));
+        // Make sure dhcpagent is running (ipadm create-addr -T dhcp starts it via svc, which
+        // we do not have; the agent needs its config files and a writable /etc/dhcp + /var/run).
+        if exists("/sbin/dhcpagent") && !exists("/var/run/dhcpagent.pid") {
+            let _ = std::fs::create_dir_all("/etc/dhcp");
+            let _ = std::fs::create_dir_all("/var/run");
+            unsafe { let _ = raw_spawn("/sbin/dhcpagent", &["dhcpagent", "-f"]); }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            log(&format!("dhcpagent pidfile={}", exists("/var/run/dhcpagent.pid")));
+        }
         let r1 = std::process::Command::new("/sbin/ipadm").args(["create-if", "-t", &iface]).status();
         log(&format!("ipadm create-if: {:?}", r1));
         let addr = format!("{}/v4", iface);
-        let r2 = std::process::Command::new("/sbin/ipadm").args(["create-addr", "-t", "-T", "dhcp", &addr]).status();
+        // -w 15: wait up to 15s for the DHCP lease instead of returning immediately.
+        let r2 = std::process::Command::new("/sbin/ipadm")
+            .args(["create-addr", "-t", "-T", "dhcp", "-w", "15", &addr]).status();
         log(&format!("ipadm create-addr dhcp: {:?}", r2));
         let out = std::process::Command::new("/sbin/ipadm").args(["show-addr"]).output();
         match &out {
@@ -764,9 +775,10 @@ pub fn run_pid1() -> i32 {
         }
         let ok = out.map(|o| String::from_utf8_lossy(&o.stdout).contains("10.0.2.15")).unwrap_or(false);
         if !ok {
-            let _ = crate::dhcp::native_setup(&iface);
-            let _ = std::process::Command::new("/sbin/route").args(["add", "default", "10.0.2.2"]).status();
+            let _ = std::process::Command::new("/sbin/ipadm")
+                .args(["create-addr", "-t", "-T", "static", "-a", "10.0.2.15/24", &addr]).status();
         }
+        let _ = std::process::Command::new("/sbin/route").args(["add", "default", "10.0.2.2"]).status();
         ip = Some("10.0.2.15".into());
     }
     log(&format!("network ip={:?}", ip));
