@@ -337,94 +337,33 @@ fn pseudo_fs_bsd() {
 }
 
 
-/// illumos/Solaris: populate a fresh tmpfs /dev from the devfs entries under /devices/pseudo.
+/// illumos/Solaris: let devfsadm populate the kernel devfs /dev (the kernel mounts devfs at
+/// /dev; its namespace starts empty and devfsadm creates the /dev nodes/links from /devices).
+/// devfsadm needs a writable /etc/dev for its lock and link database, so overlay just that
+/// directory with tmpfs and carry the read-only .devlink_db over.
 #[cfg(any(target_os = "illumos", target_os = "solaris"))]
 fn illumos_dev_nodes() {
-    let probe = "/dev/.fileos-probe";
-    let writable = match std::fs::File::create(probe) {
-        Ok(_) => { let _ = std::fs::remove_file(probe); true }
-        Err(_) => false,
-    };
-    if !writable {
-        // devfs is read-only on a hsfs root. Mount a tmpfs over /dev and copy the devfs tree
-        // entries we need with mknod (done below). devfsadm wants a writable /etc/dev for its
-        // lock file: /etc/dev exists in the ISO root, overlay just that directory with tmpfs.
-        if unsafe { crate::sys::mount_tmpfs_overlay("/etc/dev") } != 0 {
-            let _ = std::fs::create_dir_all("/etc/dev");
-            unsafe { crate::sys::mount_tmpfs_overlay("/etc/dev") };
-        }
-        // devfsadm wants to update /etc/path_to_inst: overlay all of /etc with tmpfs and
-        // restore the files it needs from the read-only ISO root is not possible after the
-        // overlay, so just copy path_to_inst/devlink.tab into the tmpfs first.
-        let _ = std::fs::write("/etc/path_to_inst", "");
-        if unsafe { crate::sys::mount_tmpfs_overlay("/dev") } != 0 {
-            log(&format!("mount tmpfs on /dev failed: {}", std::io::Error::last_os_error()));
-        }
+    let saved_db = std::fs::read("/etc/dev/.devlink_db").ok();
+    let _ = std::fs::create_dir_all("/etc/dev");
+    if unsafe { crate::sys::mount_tmpfs_overlay("/etc/dev") } != 0 {
+        log(&format!("mount tmpfs on /etc/dev failed: {}", std::io::Error::last_os_error()));
     }
-    // Now that /dev and /etc are writable, let the real devfsadm populate the device nodes.
+    if let Some(db) = saved_db {
+        let _ = std::fs::write("/etc/dev/.devlink_db", db);
+    }
+    // Run devfsadm to create the device nodes on the real devfs /dev. First for the whole
+    // device tree (net drivers attach when their /dev/net nodes are created), then explicitly
+    // for the network class in case the first pass ran before the net modules were loaded.
     if exists("/usr/sbin/devfsadm") {
-        let out = std::process::Command::new("/usr/sbin/devfsadm").args(["-c", "net"]).output();
-        match &out {
-            Ok(o) => log(&format!("devfsadm -c net: {:?} err={}", o.status, String::from_utf8_lossy(&o.stderr))),
-            Err(e) => log(&format!("devfsadm -c net failed: {}", e)),
-        }
-    }
-    // Create char nodes on the writable /dev using the real dev_t of the devfs nodes.
-    let nodes: &[(&str, &str)] = &[
-        ("console", "/devices/pseudo/cn@0:console"),
-        ("syscon", "/devices/pseudo/cn@0:syscon"),
-        ("null", "/devices/pseudo/mm@0:null"),
-        ("zero", "/devices/pseudo/mm@0:zero"),
-        ("full", "/devices/pseudo/mm@0:full"),
-        ("mem", "/devices/pseudo/mm@0:mem"),
-        ("kmem", "/devices/pseudo/mm@0:kmem"),
-        ("random", "/devices/pseudo/random@0:random"),
-        ("urandom", "/devices/pseudo/random@0:urandom"),
-        ("dld", "/devices/pseudo/dld@0:ctl"),
-        ("ip", "/devices/pseudo/ip@0:ip"),
-        ("ip6", "/devices/pseudo/ip@0:ip"),
-        ("udp", "/devices/pseudo/udp@0:udp"),
-        ("udp6", "/devices/pseudo/udp@0:udp"),
-        ("tcp", "/devices/pseudo/tcp@0:tcp"),
-        ("tcp6", "/devices/pseudo/tcp@0:tcp"),
-        ("arp", "/devices/pseudo/arp@0:arp"),
-        ("rawip", "/devices/pseudo/icmp@0:icmp"),
-        ("rawip6", "/devices/pseudo/icmp@0:icmp"),
-        ("ticlts", "/devices/pseudo/tl@0:ticlts"),
-        ("ticots", "/devices/pseudo/tl@0:ticots"),
-        ("ticotsord", "/devices/pseudo/tl@0:ticotsord"),
-    ];
-    let mut mk = |name: &str, src: &str| {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(md) = std::fs::metadata(src) else { return };
-        if (md.mode() & libc::S_IFMT) != libc::S_IFCHR { return }
-        let p = format!("/dev/{}", name);
-        if let Some(parent) = Path::new(&p).parent() { let _ = std::fs::create_dir_all(parent); }
-        if let Ok(c) = crate::os::cstr(&p) {
-            let _ = std::fs::remove_file(&p);
-            unsafe { libc::mknod(c.as_ptr(), (libc::S_IFCHR | 0o666) as libc::mode_t, md.rdev()) };
-        }
-    };
-    for (name, src) in nodes { mk(name, src); }
-    mk("ipnet/lo0", "/devices/pseudo/ipnet@0:lo0");
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, String)>) {
-        if depth > 5 { return }
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
-            if let Some((_, dev)) = name.split_once(':') {
-                if dev.starts_with("vio") || dev.starts_with("e1000") || dev.starts_with("nge")
-                    || dev.starts_with("virt") || dev.starts_with("ixgbe") {
-                    out.push((dev.to_string(), p.to_string_lossy().to_string()));
-                }
+        for args in [&["-c", "net"][..], &["-i", "vioif"][..]] {
+            let out = std::process::Command::new("/usr/sbin/devfsadm").args(args).output();
+            match &out {
+                Ok(o) => log(&format!("devfsadm {:?}: {:?} out={} err={}", args, o.status,
+                    String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+                Err(e) => log(&format!("devfsadm {:?} failed: {}", args, e)),
             }
-            if p.is_dir() { walk(&p, depth + 1, out); }
         }
     }
-    let mut netdevs = Vec::new();
-    walk(Path::new("/devices"), 0, &mut netdevs);
-    for (name, devpath) in netdevs { mk(&format!("net/{}", name), &devpath); }
 }
 
 /// fork()+execve() the agent directly (no std::process machinery). stdio: console if available.
