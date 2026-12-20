@@ -670,6 +670,36 @@ pub fn run_pid1() -> i32 {
             }
             log(&format!("dlmgmtd door={}", exists("/etc/svc/volatile/dladm/dlmgmt_door")));
         }
+        // ipmgmtd owns the network configuration database and its door (/etc/svc/volatile/
+        // ipadm/ipmgmt_door); ipadm(8) reports "Object not found" for every operation without it.
+        let _ = std::fs::create_dir_all("/etc/ipadm");
+        let _ = std::fs::create_dir_all("/etc/svc/volatile/ipadm");
+        if exists("/lib/inet/ipmgmtd") && !exists("/etc/svc/volatile/ipadm/ipmgmt_door") {
+            let started: Result<u32, std::io::Error> = unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    let prog = std::ffi::CString::new("/lib/inet/ipmgmtd").unwrap();
+                    let arg1 = std::ffi::CString::new("ipmgmtd").unwrap();
+                    let env1 = std::ffi::CString::new("SMF_FMRI=svc:/network/ip-interface-management:default").unwrap();
+                    let env2 = std::ffi::CString::new("PATH=/sbin:/usr/sbin:/bin:/usr/bin").unwrap();
+                    let argv = [arg1.as_ptr(), std::ptr::null()];
+                    let envp = [env1.as_ptr(), env2.as_ptr(), std::ptr::null()];
+                    libc::chdir(b"/\0".as_ptr() as *const libc::c_char);
+                    libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                    libc::_exit(127);
+                } else if pid > 0 { Ok(pid as u32) } else { Err(std::io::Error::last_os_error()) }
+            };
+            match started {
+                Ok(pid) => log(&format!("ipmgmtd started pid={}", pid)),
+                Err(e) => log(&format!("ipmgmtd spawn failed: {}", e)),
+            }
+            for i in 0..40 {
+                if exists("/etc/svc/volatile/ipadm/ipmgmt_door") { break }
+                if i == 20 { log("waiting for ipmgmtd door"); }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            log(&format!("ipmgmtd door={}", exists("/etc/svc/volatile/ipadm/ipmgmt_door")));
+        }
         let iface = crate::dhcp::detect_iface().unwrap_or_else(|| "vioif0".to_string());
         log(&format!("illumos iface={}", iface));
         // Open /dev/dld first: this loads the dld (datalink) module and triggers MAC device
