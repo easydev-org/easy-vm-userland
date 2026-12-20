@@ -677,9 +677,12 @@ pub fn run_pid1() -> i32 {
             let _ = std::fs::create_dir_all("/etc/svc/volatile/dladm");
             // dlmgmtd refuses to run outside an SMF-managed service unless SMF_FMRI is set;
             // it also daemonizes (fork + setsid), so fork/exec directly with that environment.
+            let logf = b"/tmp/dlmgmtd.log\0";
             let started: Result<u32, std::io::Error> = unsafe {
                 let pid = libc::fork();
                 if pid == 0 {
+                    let fd = libc::open(logf.as_ptr() as *const libc::c_char, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+                    if fd >= 0 { libc::dup2(fd, 1); libc::dup2(fd, 2); }
                     let prog = std::ffi::CString::new("/sbin/dlmgmtd").unwrap();
                     let arg1 = std::ffi::CString::new("dlmgmtd").unwrap();
                     let arg2 = std::ffi::CString::new("dlmgmtd").unwrap();
@@ -701,16 +704,19 @@ pub fn run_pid1() -> i32 {
                 if i == 20 { log("waiting for dlmgmtd door"); }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            log(&format!("dlmgmtd door={} /system/volatile={}", exists("/etc/svc/volatile/dladm/dlmgmt_door"), exists("/system/volatile/dladm/dlmgmt_door")));
+            log(&format!("dlmgmtd door={} /system/volatile={} log={}", exists("/etc/svc/volatile/dladm/dlmgmt_door"), exists("/system/volatile/dladm/dlmgmt_door"), std::fs::read_to_string("/tmp/dlmgmtd.log").unwrap_or_default().replace('\n', " | ")));
         }
         // ipmgmtd owns the network configuration database and its door (/etc/svc/volatile/
         // ipadm/ipmgmt_door); ipadm(8) reports "Object not found" for every operation without it.
         let _ = std::fs::create_dir_all("/etc/ipadm");
         let _ = std::fs::create_dir_all("/etc/svc/volatile/ipadm");
         if exists("/lib/inet/ipmgmtd") && !exists("/etc/svc/volatile/ipadm/ipmgmt_door") {
+            let logf = b"/tmp/ipmgmtd.log\0";
             let started: Result<u32, std::io::Error> = unsafe {
                 let pid = libc::fork();
                 if pid == 0 {
+                    let fd = libc::open(logf.as_ptr() as *const libc::c_char, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+                    if fd >= 0 { libc::dup2(fd, 1); libc::dup2(fd, 2); }
                     let prog = std::ffi::CString::new("/lib/inet/ipmgmtd").unwrap();
                     let arg1 = std::ffi::CString::new("ipmgmtd").unwrap();
                     let env1 = std::ffi::CString::new("SMF_FMRI=svc:/network/ip-interface-management:default").unwrap();
@@ -731,7 +737,7 @@ pub fn run_pid1() -> i32 {
                 if i == 20 { log("waiting for ipmgmtd door"); }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            log(&format!("ipmgmtd door={} /system/volatile={}", exists("/etc/svc/volatile/ipadm/ipmgmt_door"), exists("/system/volatile/ipadm/ipmgmt_door")));
+            log(&format!("ipmgmtd door={} /system/volatile={} log={}", exists("/etc/svc/volatile/ipadm/ipmgmt_door"), exists("/system/volatile/ipadm/ipmgmt_door"), std::fs::read_to_string("/tmp/ipmgmtd.log").unwrap_or_default().replace('\n', " | ")));
         }
         // Diagnostics: verify the name service databases are readable and resolvable (Solaris
         // ifconfig/devfsadm need getpwnam("root") + chkauthattr()).
