@@ -297,18 +297,21 @@ fn pseudo_fs_bsd() {
         for tgt in ["/tmp", "/var", "/root", "/etc"] {
             openbsd_mount_mfs(tgt);
         }
-        // OpenBSD's default RLIMIT_NOFILE is 128, too small for the agent's worker threads and
-        // sockets; raise it to 1024 if permitted.
+        // OpenBSD's kernel default rlimits for PID1 are much lower than the login-shell defaults
+        // (e.g. RLIMIT_DATA/RLIMIT_STACK): the agent's 64 worker threads with 2 MiB stacks then
+        // fail with ENOMEM. Raise the usual resource limits to their hard maxima.
         unsafe {
-            let mut rl: libc::rlimit = std::mem::zeroed();
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
-                log(&format!("openbsd nofile cur={} max={}", rl.rlim_cur, rl.rlim_max));
-                if rl.rlim_cur < 1024 {
-                    rl.rlim_cur = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max >= 1024 { 1024 } else { rl.rlim_max };
-                    let sr = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
-                    log(&format!("openbsd setrlimit r={} cur={}", sr, rl.rlim_cur));
+            let raise = |res: libc::c_int| {
+                let mut rl: libc::rlimit = std::mem::zeroed();
+                if libc::getrlimit(res, &mut rl) == 0 && rl.rlim_cur < rl.rlim_max {
+                    rl.rlim_cur = rl.rlim_max;
+                    libc::setrlimit(res, &rl);
                 }
-            }
+            };
+            raise(libc::RLIMIT_NOFILE);
+            raise(libc::RLIMIT_DATA);
+            raise(libc::RLIMIT_STACK);
+            raise(libc::RLIMIT_NPROC);
         }
     }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
@@ -445,38 +448,6 @@ unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
 
 fn start_agent() {
     if exists("/var/run/fileos-agent.pid") { return }
-    #[cfg(target_os = "openbsd")]
-    if exists("/usr/bin/mfsthr2") {
-        if let Ok(o) = std::process::Command::new("/usr/bin/mfsthr2").output() {
-            log(&format!("mfsthr2: {} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
-        } else {
-            log("mfsthr2 failed to run");
-        }
-    }
-    #[cfg(target_os = "openbsd")]
-    if exists("/usr/bin/thr2m") {
-        if let Ok(o) = std::process::Command::new("/usr/bin/thr2m").output() {
-            log(&format!("thr2m: {} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
-        } else {
-            log("thr2m failed to run");
-        }
-    }
-    #[cfg(target_os = "openbsd")]
-    if exists("/usr/bin/ln2") {
-        // diagnostic: listener on 127.0.0.1:5555 + agent against it with backtrace
-        let _ = std::process::Command::new("/usr/bin/ln2").arg("5555").spawn();
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let mut cmd = std::process::Command::new("/usr/local/bin/easy-hypervisor-agent");
-        cmd.args(["-connect", "127.0.0.1:5555"]);
-        cmd.env("RUST_BACKTRACE", "1");
-        match cmd.spawn() {
-            Ok(ch) => {
-                log(&format!("diag agent pid={}", ch.id()));
-                std::thread::sleep(std::time::Duration::from_millis(3000));
-            }
-            Err(e) => log(&format!("diag agent spawn failed: {}", e)),
-        }
-    }
     let candidates = [
         "/usr/local/bin/easy-hypervisor-agent",
         "/opt/easyfsmod/bin/easy-hypervisor-agent",
