@@ -339,7 +339,8 @@ fn pseudo_fs_bsd() {
 /// on a read-only hsfs root sdev's backing store (/dev on the ISO) is not writable, so devfsadm
 /// fails to create the /dev symlinks ("Read-only file system"). Overlay /dev with a writable
 /// tmpfs first, then run devfsadm: it creates the devinfo nodes in /devices (devfs) and the
-/// /dev symlinks/device nodes in the tmpfs. Opening a node then attaches its driver.
+/// /dev symlinks. Finally create the character nodes we need in the tmpfs /dev with the real
+/// dev_t values from /devices (including /dev/net/<link>, which sdev would create on lookup).
 #[cfg(any(target_os = "illumos", target_os = "solaris"))]
 fn illumos_dev_nodes() {
     // /etc/dev holds devfsadm's lock/link database; overlay it with tmpfs and carry the
@@ -356,10 +357,19 @@ fn illumos_dev_nodes() {
     if unsafe { crate::sys::mount_tmpfs_overlay("/dev") } != 0 {
         log(&format!("mount tmpfs on /dev failed: {}", std::io::Error::last_os_error()));
     }
+    // Early console/null nodes so std::process::Command works (it opens /dev/null).
+    for (name, src) in [("console", "/devices/pseudo/cn@0:console"),
+                        ("null", "/devices/pseudo/mm@0:null")] {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(md) = std::fs::metadata(src) {
+            if let Ok(c) = crate::os::cstr(&format!("/dev/{}", name)) {
+                let _ = std::fs::remove_file(&format!("/dev/{}", name));
+                unsafe { libc::mknod(c.as_ptr(), (libc::S_IFCHR | 0o666) as libc::mode_t, md.rdev()) };
+            }
+        }
+    }
     if exists("/usr/sbin/devfsadm") {
-        // std::process::Command cannot be used before /dev/null exists; fork+execve inherits
-        // our console fds 0..2.
-        for args in [&["-v", "-c", "net"][..], &["-v", "-i", "vioif"][..]] {
+        for args in [&["-c", "net"][..], &["-i", "vioif"][..]] {
             unsafe {
                 let pid = libc::fork();
                 if pid == 0 {
@@ -369,26 +379,72 @@ fn illumos_dev_nodes() {
                     let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
                     ptrs.push(std::ptr::null());
                     let env: [*const libc::c_char; 1] = [std::ptr::null()];
-                    let out = libc::open(b"/tmp/devfsadm.log\0".as_ptr() as *const libc::c_char,
-                                         libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
-                    if out >= 0 { libc::dup2(out, 1); libc::dup2(out, 2); }
                     libc::execve(prog.as_ptr(), ptrs.as_ptr(), env.as_ptr());
                     libc::_exit(127);
                 } else if pid > 0 {
                     let mut st: libc::c_int = 0;
                     libc::waitpid(pid, &mut st as *mut libc::c_int, 0);
-                    let o = std::fs::read_to_string("/tmp/devfsadm.log").unwrap_or_default();
-                    let tail: String = o.lines().rev().take(8).collect::<Vec<_>>().join(" | ");
-                    log(&format!("devfsadm {:?} exit={} out={}", args, st, tail));
+                    log(&format!("devfsadm {:?} exit={}", args, st));
                 }
             }
         }
     }
-    for d in ["/dev", "/dev/net", "/devices/pci@0,0"] {
-        let names: Vec<String> = std::fs::read_dir(d).map(|rd| rd.flatten().take(24)
-            .map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
-        log(&format!("ls {} = {:?}", d, names));
+    // Create char nodes on the writable /dev using the real dev_t of the devfs nodes.
+    let nodes: &[(&str, &str)] = &[
+        ("console", "/devices/pseudo/cn@0:console"),
+        ("syscon", "/devices/pseudo/cn@0:syscon"),
+        ("null", "/devices/pseudo/mm@0:null"),
+        ("zero", "/devices/pseudo/mm@0:zero"),
+        ("full", "/devices/pseudo/mm@0:full"),
+        ("mem", "/devices/pseudo/mm@0:mem"),
+        ("kmem", "/devices/pseudo/mm@0:kmem"),
+        ("random", "/devices/pseudo/random@0:random"),
+        ("urandom", "/devices/pseudo/random@0:urandom"),
+        ("dld", "/devices/pseudo/dld@0:ctl"),
+        ("ip", "/devices/pseudo/ip@0:ip"),
+        ("ip6", "/devices/pseudo/ip@0:ip"),
+        ("udp", "/devices/pseudo/udp@0:udp"),
+        ("udp6", "/devices/pseudo/udp@0:udp"),
+        ("tcp", "/devices/pseudo/tcp@0:tcp"),
+        ("tcp6", "/devices/pseudo/tcp@0:tcp"),
+        ("arp", "/devices/pseudo/arp@0:arp"),
+        ("rawip", "/devices/pseudo/icmp@0:icmp"),
+        ("rawip6", "/devices/pseudo/icmp@0:icmp"),
+        ("ticlts", "/devices/pseudo/tl@0:ticlts"),
+        ("ticots", "/devices/pseudo/tl@0:ticots"),
+        ("ticotsord", "/devices/pseudo/tl@0:ticotsord"),
+    ];
+    let mut mk = |name: &str, src: &str| {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(md) = std::fs::metadata(src) else { return };
+        if (md.mode() & libc::S_IFMT) != libc::S_IFCHR { return }
+        let p = format!("/dev/{}", name);
+        if let Some(parent) = Path::new(&p).parent() { let _ = std::fs::create_dir_all(parent); }
+        if let Ok(c) = crate::os::cstr(&p) {
+            let _ = std::fs::remove_file(&p);
+            unsafe { libc::mknod(c.as_ptr(), (libc::S_IFCHR | 0o666) as libc::mode_t, md.rdev()) };
+        }
+    };
+    for (name, src) in nodes { mk(name, src); }
+    mk("ipnet/lo0", "/devices/pseudo/ipnet@0:lo0");
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, String)>) {
+        if depth > 5 { return }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some((_, dev)) = name.split_once(':') {
+                if dev.starts_with("vio") || dev.starts_with("e1000") || dev.starts_with("nge")
+                    || dev.starts_with("virt") || dev.starts_with("ixgbe") {
+                    out.push((dev.to_string(), p.to_string_lossy().to_string()));
+                }
+            }
+            if p.is_dir() { walk(&p, depth + 1, out); }
+        }
     }
+    let mut netdevs = Vec::new();
+    walk(Path::new("/devices"), 0, &mut netdevs);
+    for (name, devpath) in netdevs { mk(&format!("net/{}", name), &devpath); }
 }
 
 /// fork()+execve() the agent directly (no std::process machinery). stdio: console if available.
