@@ -909,8 +909,15 @@ pub fn run_pid1() -> i32 {
             log(&format!("mnttab: {}", m.replace('\n', " | ")));
         }
         log(&format!("ls /system/contract: {:?}", std::fs::read_dir("/system/contract").map(|r| r.flatten().take(10).map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>())));
+        // Solaris SMF-initialized interfaces: the physical link net0 is disabled until its IP
+        // interface object is enabled/created; on illumos create-if is enough. Try enable-if first.
+        let _ = std::process::Command::new("/sbin/ipadm").args(["enable-if", "-t", &iface]).status();
         let r1 = std::process::Command::new("/sbin/ipadm").args(["create-if", "-t", &iface]).status();
         log(&format!("ipadm create-if: {:?}", r1));
+        let o = std::process::Command::new("/sbin/ipadm").args(["show-if"]).output();
+        if let Ok(o) = o { log(&format!("ipadm show-if after create: {}", String::from_utf8_lossy(&o.stdout).replace('\n', " | "))); }
+        let o = std::process::Command::new("/sbin/ipadm").args(["show-addr"]).output();
+        if let Ok(o) = o { log(&format!("ipadm show-addr before dhcp: {}", String::from_utf8_lossy(&o.stdout).replace('\n', " | "))); }
         let addr = format!("{}/v4", iface);
         // -w 15: wait up to 15s for the DHCP lease instead of returning immediately.
         let r2 = std::process::Command::new("/sbin/ipadm")
