@@ -168,6 +168,17 @@ pub fn detect_iface() -> Option<String> {
     if let Ok(out) = std::process::Command::new("dladm").arg("show-phys").arg("-p").arg("-o").arg("link").output() {
         for l in String::from_utf8_lossy(&out.stdout).lines() { let l = l.trim(); if !l.is_empty() { return Some(l.to_string()) } }
     }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        // On a scratch root dladm may not be able to open its handle yet; /dev/net has one node
+        // per link (e.g. vioif0). Use the first non-loopback name there.
+        if let Ok(rd) = std::fs::read_dir("/dev/net") {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if !n.is_empty() && !n.starts_with("lo") { return Some(n) }
+            }
+        }
+    }
     // libc getifaddrs (works regardless of whether `ifconfig`/`dladm` exists on a scratch root)
     #[cfg(not(target_os = "linux"))]
     {
@@ -577,28 +588,42 @@ fn solaris_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "DLPI DHCP: use native dhcpagent fallback"))
 }
 
+pub fn native_setup(iface: &str) -> io::Result<()> { native_dhcp(iface) }
+
 fn native_dhcp(iface: &str) -> io::Result<()> {
-    // Fallback: invoke the OS's native DHCP client if present.
-    let cmds: Vec<Vec<&str>> = vec![
-        vec!["udhcpc", "-i", iface, "-q", "-n", "-t", "5"],
-        vec!["dhclient", iface],
-        vec!["dhcpcd", "-q", "-t", "5", iface],
-        vec!["dhcpleased-check"],
-        vec!["ipadm", "create-if", iface],
-    ];
-    for c in &cmds {
-        if let Ok(out) = std::process::Command::new(c[0]).args(&c[1..]).status() {
-            if out.success() { return Ok(()) }
-        }
-    }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
-        let _ = std::process::Command::new("ipadm").args(["create-if", iface]).status();
+        // Scratch root: the only way to plumb is the native ipadm tool (needs /dev/dld from
+        // devfs, which the kernel mounts on /dev). Use -t (temporary, no persistent files on the
+        // read-only ISO root), then DHCP, falling back to the slirp static address.
         let addr = format!("{}/v4", iface);
-        let _ = std::process::Command::new("ipadm").args(["create-addr", "-T", "dhcp", &addr]).status();
+        let _ = std::process::Command::new("/sbin/ipadm").args(["create-if", "-t", iface]).status();
+        let ok = std::process::Command::new("/sbin/ipadm")
+            .args(["create-addr", "-t", "-T", "dhcp", &addr]).status()
+            .map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            let _ = std::process::Command::new("/sbin/ipadm")
+                .args(["create-addr", "-t", "-T", "static", "-a", "10.0.2.15/24", &addr]).status();
+            let _ = std::process::Command::new("/sbin/route").args(["add", "default", "10.0.2.2"]).status();
+        }
         return Ok(());
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, "no native DHCP client"))
+    #[cfg(not(any(target_os = "illumos", target_os = "solaris")))]
+    {
+        // Fallback: invoke the OS's native DHCP client if present.
+        let cmds: Vec<Vec<&str>> = vec![
+            vec!["udhcpc", "-i", iface, "-q", "-n", "-t", "5"],
+            vec!["dhclient", iface],
+            vec!["dhcpcd", "-q", "-t", "5", iface],
+            vec!["dhcpleased-check"],
+        ];
+        for c in &cmds {
+            if let Ok(out) = std::process::Command::new(c[0]).args(&c[1..]).status() {
+                if out.success() { return Ok(()) }
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, "no native DHCP client"))
+    }
 }
 
 /// Acquire a lease: try our own client, then optionally the native fallback.
@@ -634,15 +659,15 @@ pub fn apply(iface: &str, lease: &Lease) -> io::Result<()> {
     {
         let _ = std::process::Command::new("ifconfig").args([iface, "inet", &lease.ip.to_string(), "netmask", &lease.mask.to_string(), "up"]).status();
         if let Some(r) = lease.router {
-            let _ = std::process::Command::new("route").args(["add", "default", &r.to_string()]).status();
+            let _ = std::process::Command::new("/sbin/route").args(["add", "default", &r.to_string()]).status();
         }
     }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
-        let _ = std::process::Command::new("ipadm").args(["create-if", iface]).status();
-        let _ = std::process::Command::new("ipadm").args(["create-addr", "-T", "static", "-a", &format!("{}/{}", lease.ip, prefix(lease.mask)), &format!("{}/v4", iface)]).status();
+        let _ = std::process::Command::new("/sbin/ipadm").args(["create-if", iface]).status();
+        let _ = std::process::Command::new("/sbin/ipadm").args(["create-addr", "-T", "static", "-a", &format!("{}/{}", lease.ip, prefix(lease.mask)), &format!("{}/v4", iface)]).status();
         if let Some(r) = lease.router {
-            let _ = std::process::Command::new("route").args(["add", "default", &r.to_string()]).status();
+            let _ = std::process::Command::new("/sbin/route").args(["add", "default", &r.to_string()]).status();
         }
     }
     if let Some(first) = lease.dns.first() {

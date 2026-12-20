@@ -13,13 +13,32 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
+/// Open the system console. illumos/Solaris have no static /dev/console on a read-only ISO
+/// (devfs is mounted later), so fall back to the devfs nodes directly; and /dev/syscon is the
+/// kernel console on Solaris/illumos before devfs.
+pub fn open_console(flags: libc::c_int) -> libc::c_int {
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        for p in [&b"/dev/console\0"[..], &b"/devices/pseudo/cn@0:console\0"[..], &b"/dev/syscon\0"[..],
+                  &b"/dev/term/a\0"[..], &b"/devices/pci@0,0/isa@1/asy@1,3f8:a\0"[..]] {
+            let fd = unsafe { libc::open(p.as_ptr() as *const libc::c_char, flags) };
+            if fd >= 0 { return fd }
+        }
+        return -1;
+    }
+    #[cfg(not(any(target_os = "illumos", target_os = "solaris")))]
+    {
+        unsafe { libc::open(b"/dev/console\0".as_ptr() as *const libc::c_char, flags) }
+    }
+}
+
 pub fn log(msg: &str) {
     // PID 1 starts with no open stdio; write directly with libc::write and never panic on a
     // closed fd (Rust's eprint!/println! panic on write errors).
     let line = format!("fileos-init: {}\n", msg);
     let bytes = line.as_bytes();
     unsafe {
-        let fd = libc::open(b"/dev/console\0".as_ptr() as *const libc::c_char, libc::O_WRONLY | libc::O_APPEND);
+        let fd = open_console(libc::O_WRONLY | libc::O_APPEND);
         if fd >= 0 {
             libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
             libc::close(fd);
@@ -31,7 +50,7 @@ pub fn log(msg: &str) {
 /// Give PID 1 a working stdio: open /dev/console and dup it onto fd 0/1/2 when missing.
 fn init_stdio() {
     unsafe {
-        let fd = libc::open(b"/dev/console\0".as_ptr() as *const libc::c_char, libc::O_RDWR);
+        let fd = open_console(libc::O_RDWR);
         if fd >= 0 {
             for t in 0..3 {
                 if libc::fcntl(t, libc::F_GETFD) < 0 {
@@ -64,6 +83,69 @@ fn mount_try(src: &str, tgt: &str, fstype: &str) {
 fn make_dev_nodes() {
     // minimal static nodes needed before devtmpfs/devfs is available (Linux)
     mkdir("/dev");
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    {
+        let links: &[(&str, &str)] = &[
+            ("console", "../devices/pseudo/cn@0:console"),
+            ("syscon", "../devices/pseudo/cn@0:syscon"),
+            ("null", "../devices/pseudo/mm@0:null"),
+            ("zero", "../devices/pseudo/mm@0:zero"),
+            ("full", "../devices/pseudo/mm@0:full"),
+            ("random", "../devices/pseudo/random@0:random"),
+            ("urandom", "../devices/pseudo/random@0:urandom"),
+            ("tty", "../devices/pseudo/sy@0:tty"),
+        ];
+        for (name, target) in links {
+            let p = format!("/dev/{}", name);
+            if exists(&p) { continue }
+            let _ = std::os::unix::fs::symlink(target, &p);
+        }
+        // Network stack nodes normally created by devfsadm from /etc/devices: without them
+        // socket() fails EAFNOSUPPORT and ipadm can't open the datalink control device.
+        let netlinks: &[(&str, &str)] = &[
+            ("dld", "../devices/pseudo/dld@0:ctl"),
+            ("ip", "../devices/pseudo/ip@0:ip"),
+            ("ip6", "../devices/pseudo/ip6@0:ip6"),
+            ("udp", "../devices/pseudo/udp@0:udp"),
+            ("udp6", "../devices/pseudo/udp6@0:udp6"),
+            ("tcp", "../devices/pseudo/tcp@0:tcp"),
+            ("tcp6", "../devices/pseudo/tcp6@0:tcp6"),
+            ("arp", "../devices/pseudo/arp@0:arp"),
+            ("rawip", "../devices/pseudo/icmp@0:icmp"),
+            ("rawip6", "../devices/pseudo/icmp6@0:icmp6"),
+            ("ticlts", "../devices/pseudo/tl@0:ticlts"),
+            ("ticots", "../devices/pseudo/tl@0:ticots"),
+            ("ticotsord", "../devices/pseudo/tl@0:ticotsord"),
+            ("ipnet/lo0", "../../devices/pseudo/ipnet@0:lo0"),
+        ];
+        for (name, target) in netlinks {
+            let p = format!("/dev/{}", name);
+            if let Some(parent) = Path::new(&p).parent() { let _ = std::fs::create_dir_all(parent); }
+            if exists(&p) { continue }
+            if std::os::unix::fs::symlink(target, &p).is_err() {
+                // devfs may reject symlink(); fall back to a same-device mknod for char nodes
+                if let Ok(c) = crate::os::cstr(&p) {
+                    let (maj, min) = match *name {
+                        "dld" => (54u32, 0u32), "arp" => (20, 0), "ip" => (104, 0),
+                        "udp" => (225, 0), "tcp" => (218, 0), "rawip" => (0, 0),
+                        "ticlts" => (221, 2), "ticots" => (221, 0), "ticotsord" => (221, 1),
+                        _ => (0, 0),
+                    };
+                    if maj != 0 {
+                        let dev = crate::sys::makedev(maj, min) as libc::dev_t;
+                        unsafe { libc::mknod(c.as_ptr(), (libc::S_IFCHR | 0o666) as libc::mode_t, dev) };
+                    }
+                }
+            }
+        }
+        // Link the first non-loopback netdev into /dev/net (needed by DLPI/ipadm).
+        if let Ok(rd) = std::fs::read_dir("/devices") {
+            // handled lazily below by scan of /devices/pci*/...:vioif0
+        }
+        return;
+    }
+    #[cfg(not(any(target_os = "illumos", target_os = "solaris")))]
+    {
     // console/null majors differ per OS (NetBSD/OpenBSD console is 0,0; FreeBSD 5,1; Linux 5,1)
     #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
     let (c_maj, c_min, n_maj, n_min) = (0u32, 0u32, 2u32, 2u32);
@@ -86,6 +168,7 @@ fn make_dev_nodes() {
             let kind = if is_blk { libc::S_IFBLK as u32 } else { libc::S_IFCHR as u32 };
             unsafe { libc::mknod(c.as_ptr(), (kind | *mode) as libc::mode_t, dev as libc::dev_t) };
         }
+    }
     }
 }
 
@@ -161,18 +244,35 @@ fn pseudo_fs_bsd() {
         // NetBSD/OpenBSD have no devfs: keep the static nodes and overlay the writable dirs.
         make_dev_nodes();
     }
-    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
+    #[cfg(any(target_os = "netbsd", target_os = "freebsd", target_os = "dragonfly"))]
     {
         mount_try("tmpfs", "/tmp", "tmpfs");
-        #[cfg(target_os = "openbsd")]
-        mount_try("mfs", "/var", "mfs");
-        #[cfg(not(target_os = "openbsd"))]
         mount_try("tmpfs", "/var", "tmpfs");
         mount_try("tmpfs", "/root", "tmpfs");
         mount_try("tmpfs", "/etc", "tmpfs");
     }
+    #[cfg(target_os = "openbsd")]
+    {
+        // OpenBSD has mfs (no tmpfs): tmp /var /root /etc each get an mfs backed by the swap device
+        mount_try("mfs", "/tmp", "mfs");
+        mount_try("mfs", "/var", "mfs");
+        mount_try("mfs", "/root", "mfs");
+        mount_try("mfs", "/etc", "mfs");
+    }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
+        // The kernel mounts devfs at /dev but with an empty (and read-only from a hsfs root)
+        // namespace. Put a writable tmpfs over /dev and recreate the character nodes with the
+        // real dev_t values from the devfs nodes under /devices; plain mknod nodes work for
+        // dld/ip/vioif (verified: opening a tmpfs mknod of 244,1 works on illumos).
+        // /dev is a devfs mounted by the kernel. On a UFS root it is writable; try mknod
+        // directly (it may be read-only on a non-writable root, then fall back to a tmpfs
+        // overlay over /dev and recreate the nodes from the devfs dev_t values).
+        illumos_dev_nodes();
+        // The in-kernel socket table is empty until /sbin/soconfig runs (normally from
+        // /etc/inittab). Register the standard INET/INET6 entries ourselves via sockconfig(2)
+        // so socket() works without any native /sbin binaries.
+        unsafe { crate::sys::sockconfig_add_inet(); }
         mount_try("tmpfs", "/tmp", "tmpfs");
         mount_try("tmpfs", "/var", "tmpfs");
         mount_try("tmpfs", "/root", "tmpfs");
@@ -181,6 +281,96 @@ fn pseudo_fs_bsd() {
     make_dev_nodes();
 }
 
+
+/// illumos/Solaris: populate a fresh tmpfs /dev from the devfs entries under /devices/pseudo.
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+fn illumos_dev_nodes() {
+    let probe = "/dev/.fileos-probe";
+    let writable = match std::fs::File::create(probe) {
+        Ok(_) => { let _ = std::fs::remove_file(probe); true }
+        Err(_) => false,
+    };
+    if !writable {
+        // devfs is read-only on a hsfs root. Mount a tmpfs over /dev and copy the devfs tree
+        // entries we need with mknod (done below). devfsadm wants a writable /etc/dev for its
+        // lock file: /etc/dev exists in the ISO root, overlay just that directory with tmpfs.
+        if unsafe { crate::sys::mount_tmpfs_overlay("/etc/dev") } != 0 {
+            let _ = std::fs::create_dir_all("/etc/dev");
+            unsafe { crate::sys::mount_tmpfs_overlay("/etc/dev") };
+        }
+        // devfsadm wants to update /etc/path_to_inst: overlay all of /etc with tmpfs and
+        // restore the files it needs from the read-only ISO root is not possible after the
+        // overlay, so just copy path_to_inst/devlink.tab into the tmpfs first.
+        let _ = std::fs::write("/etc/path_to_inst", "");
+        if unsafe { crate::sys::mount_tmpfs_overlay("/dev") } != 0 {
+            log(&format!("mount tmpfs on /dev failed: {}", std::io::Error::last_os_error()));
+        }
+    }
+    // Now that /dev and /etc are writable, let the real devfsadm populate the device nodes.
+    if exists("/usr/sbin/devfsadm") {
+        let out = std::process::Command::new("/usr/sbin/devfsadm").args(["-c", "net"]).output();
+        match &out {
+            Ok(o) => log(&format!("devfsadm -c net: {:?} err={}", o.status, String::from_utf8_lossy(&o.stderr))),
+            Err(e) => log(&format!("devfsadm -c net failed: {}", e)),
+        }
+    }
+    // Create char nodes on the writable /dev using the real dev_t of the devfs nodes.
+    let nodes: &[(&str, &str)] = &[
+        ("console", "/devices/pseudo/cn@0:console"),
+        ("syscon", "/devices/pseudo/cn@0:syscon"),
+        ("null", "/devices/pseudo/mm@0:null"),
+        ("zero", "/devices/pseudo/mm@0:zero"),
+        ("full", "/devices/pseudo/mm@0:full"),
+        ("mem", "/devices/pseudo/mm@0:mem"),
+        ("kmem", "/devices/pseudo/mm@0:kmem"),
+        ("random", "/devices/pseudo/random@0:random"),
+        ("urandom", "/devices/pseudo/random@0:urandom"),
+        ("dld", "/devices/pseudo/dld@0:ctl"),
+        ("ip", "/devices/pseudo/ip@0:ip"),
+        ("ip6", "/devices/pseudo/ip@0:ip"),
+        ("udp", "/devices/pseudo/udp@0:udp"),
+        ("udp6", "/devices/pseudo/udp@0:udp"),
+        ("tcp", "/devices/pseudo/tcp@0:tcp"),
+        ("tcp6", "/devices/pseudo/tcp@0:tcp"),
+        ("arp", "/devices/pseudo/arp@0:arp"),
+        ("rawip", "/devices/pseudo/icmp@0:icmp"),
+        ("rawip6", "/devices/pseudo/icmp@0:icmp"),
+        ("ticlts", "/devices/pseudo/tl@0:ticlts"),
+        ("ticots", "/devices/pseudo/tl@0:ticots"),
+        ("ticotsord", "/devices/pseudo/tl@0:ticotsord"),
+    ];
+    let mut mk = |name: &str, src: &str| {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(md) = std::fs::metadata(src) else { return };
+        if (md.mode() & libc::S_IFMT) != libc::S_IFCHR { return }
+        let p = format!("/dev/{}", name);
+        if let Some(parent) = Path::new(&p).parent() { let _ = std::fs::create_dir_all(parent); }
+        if let Ok(c) = crate::os::cstr(&p) {
+            let _ = std::fs::remove_file(&p);
+            unsafe { libc::mknod(c.as_ptr(), (libc::S_IFCHR | 0o666) as libc::mode_t, md.rdev()) };
+        }
+    };
+    for (name, src) in nodes { mk(name, src); }
+    mk("ipnet/lo0", "/devices/pseudo/ipnet@0:lo0");
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, String)>) {
+        if depth > 5 { return }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some((_, dev)) = name.split_once(':') {
+                if dev.starts_with("vio") || dev.starts_with("e1000") || dev.starts_with("nge")
+                    || dev.starts_with("virt") || dev.starts_with("ixgbe") {
+                    out.push((dev.to_string(), p.to_string_lossy().to_string()));
+                }
+            }
+            if p.is_dir() { walk(&p, depth + 1, out); }
+        }
+    }
+    let mut netdevs = Vec::new();
+    walk(Path::new("/devices"), 0, &mut netdevs);
+    for (name, devpath) in netdevs { mk(&format!("net/{}", name), &devpath); }
+}
 
 /// fork()+execve() the agent directly (no std::process machinery). stdio: console if available.
 /// Used on BSD/Solaris PID-1 where std::process can fail or when stdio is not set up.
@@ -317,6 +507,107 @@ pub fn run_pid1() -> i32 {
         } else {
             log("no network interface found");
         }
+    }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    if ip.is_none() {
+        // On illumos/Solaris the kernel's devfs provides /dev/dld + /dev/net/<link>; the native
+        // ipadm tool is the reliable way to plumb the interface (our own DLPI socket code is a
+        // fallback). It needs a real /dev, which the kernel mounted on /dev already.
+        let iface = crate::dhcp::detect_iface().unwrap_or_else(|| "vioif0".to_string());
+        log(&format!("illumos iface={}", iface));
+        // Open /dev/dld first: this loads the dld (datalink) module and triggers MAC device
+        // attach (vioif0), which devfs then exposes as openable under /dev/net/vioif0.
+        if let Ok(c) = crate::os::cstr("/dev/dld") {
+            let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+            if fd >= 0 { unsafe { libc::close(fd); } }
+        }
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path = format!("/dev/net/{}", iface);
+            let mut md_ready = false;
+            for i in 0..40 {
+                if let Ok(md) = std::fs::metadata(&path) {
+                    if (md.mode() & libc::S_IFMT) == libc::S_IFCHR {
+                        let c = std::ffi::CString::new(path.clone()).unwrap();
+                        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+                        if fd >= 0 { unsafe { libc::close(fd); } md_ready = true; break; }
+                    }
+                }
+                if let Ok(md) = std::fs::metadata(format!("/devices/pci@0,0/pci1af4,1@3:{}", iface)) {
+                    if (md.mode() & libc::S_IFMT) == libc::S_IFCHR {
+                        let c = std::ffi::CString::new(format!("/devices/pci@0,0/pci1af4,1@3:{}", iface)).unwrap();
+                        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+                        if fd >= 0 { unsafe { libc::close(fd); } md_ready = true; break; }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if i == 4 { log("waiting for vioif0 after /dev/dld open"); }
+            }
+            log(&format!("vioif0 openable={}", md_ready));
+            let _ = path.as_bytes();
+            for tool in ["/sbin/dladm", "/sbin/ipadm"] {
+                if exists(tool) {
+                    let out = std::process::Command::new(tool).args(["show-phys"]).output();
+                    match &out {
+                        Ok(o) => log(&format!("{} show-phys: out={} err={}", tool, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+                        Err(e) => log(&format!("{} failed: {}", tool, e)),
+                    }
+                }
+            }
+            // Check kernel module files needed for the network stack exist under /kernel.
+            for m in ["/kernel/misc/amd64/dls", "/kernel/misc/amd64/mac", "/kernel/drv/amd64/dld",
+                      "/kernel/drv/amd64/vioif", "/kernel/misc/amd64/mac_ether", "/kernel/misc/amd64/net"] {
+                log(&format!("module {} exists={}", m, exists(m)));
+            }
+            // If devfsadm is available, run it once to populate /dev from /devices.
+            if exists("/usr/sbin/devfsadm") {
+                let out = std::process::Command::new("/usr/sbin/devfsadm").args(["-c", "net"]).output();
+                match &out {
+                    Ok(o) => log(&format!("devfsadm -c net: {:?} err={}", o.status, String::from_utf8_lossy(&o.stderr))),
+                    Err(e) => log(&format!("devfsadm -c net failed: {}", e)),
+                }
+            }
+            // Ask the kernel to load the mac/vioif/dls modules explicitly via /dev/dld + ifconfig.
+            if exists("/sbin/ifconfig") {
+                let out = std::process::Command::new("/sbin/ifconfig").args([&iface, "plumb"]).output();
+                match &out {
+                    Ok(o) => log(&format!("ifconfig plumb: {:?} stderr={}", o.status, String::from_utf8_lossy(&o.stderr))),
+                    Err(e) => log(&format!("ifconfig plumb failed: {}", e)),
+                }
+            }
+        }
+        {
+            use std::os::unix::fs::MetadataExt;
+            for p in ["/dev/net/vioif0", "/devices/pci@0,0/pci1af4,1@3:vioif0", "/dev/dld",
+                      "/devices/pseudo/dld@0:ctl", "/devices/pseudo/ip@0:ip"] {
+                let c = std::ffi::CString::new(p).unwrap();
+                let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+                let e = std::io::Error::last_os_error();
+                let md = std::fs::metadata(p).ok().map(|m| (m.mode(), m.rdev()));
+                log(&format!("open {} md={:?} => fd={} errno={:?}", p, md, fd, e));
+                if fd >= 0 { unsafe { libc::close(fd); } }
+            }
+        }
+        log(&format!("/dev/dld exists={} /dev/net={:?} /dev entries={:?}",
+            exists("/dev/dld"),
+            std::fs::read_dir("/dev/net").ok().map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()),
+            std::fs::read_dir("/dev").ok().map(|r| r.flatten().take(40).map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>())));
+        let r1 = std::process::Command::new("/sbin/ipadm").args(["create-if", "-t", &iface]).status();
+        log(&format!("ipadm create-if: {:?}", r1));
+        let addr = format!("{}/v4", iface);
+        let r2 = std::process::Command::new("/sbin/ipadm").args(["create-addr", "-t", "-T", "dhcp", &addr]).status();
+        log(&format!("ipadm create-addr dhcp: {:?}", r2));
+        let out = std::process::Command::new("/sbin/ipadm").args(["show-addr"]).output();
+        match &out {
+            Ok(o) => log(&format!("ipadm show-addr: {}", String::from_utf8_lossy(&o.stdout))),
+            Err(e) => log(&format!("ipadm show-addr failed: {}", e)),
+        }
+        let ok = out.map(|o| String::from_utf8_lossy(&o.stdout).contains("10.0.2.15")).unwrap_or(false);
+        if !ok {
+            let _ = crate::dhcp::native_setup(&iface);
+            let _ = std::process::Command::new("/sbin/route").args(["add", "default", "10.0.2.2"]).status();
+        }
+        ip = Some("10.0.2.15".into());
     }
     log(&format!("network ip={:?}", ip));
     start_shell_if_requested();

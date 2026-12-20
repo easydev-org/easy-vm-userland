@@ -58,7 +58,26 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
         }
         mount50(c_f.as_ptr(), c_t.as_ptr(), 0, std::ptr::null(), 0)
     }
-    #[cfg(not(any(target_os = "freebsd", target_os = "netbsd")))]
+    #[cfg(target_os = "openbsd")]
+    {
+        // OpenBSD has no tmpfs: use mfs, whose data argument is the path to the swap-backed
+        // device. Mounting mfs with NULL data returns EFAULT (Bad address).
+        extern "C" {
+            fn mount(_type: *const libc::c_char, dir: *const libc::c_char, flags: libc::c_int, data: *const libc::c_void) -> libc::c_int;
+        }
+        if fstype == "mfs" {
+            // mfs takes the swap device or the string "swap" as its data argument; NULL gives
+            // EFAULT and a non-existent device gives ENXIO ("Device not configured").
+            for dev in [&b"swap\0"[..], &b"/dev/sd0b\0"[..], &b"/dev/sd0c\0"[..]] {
+                if mount(c_f.as_ptr(), c_t.as_ptr(), 0, dev.as_ptr() as *const libc::c_void) == 0 {
+                    return 0;
+                }
+            }
+            return -1;
+        }
+        mount(c_f.as_ptr(), c_t.as_ptr(), 0, c_s.as_ptr() as *const libc::c_void)
+    }
+    #[cfg(not(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")))]
     {
         extern "C" {
             fn mount(_type: *const libc::c_char, dir: *const libc::c_char, flags: libc::c_int, data: *const libc::c_void) -> libc::c_int;
@@ -78,9 +97,55 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
     { libc::mount(c_s.as_ptr(), c_t.as_ptr(), c_f.as_ptr(), 0, std::ptr::null()) }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
-        // illumos/Solaris: mount(2) syscall (SYS_mount = 21 on amd64)
+        // illumos/Solaris mount(2): mount(spec, dir, mflag, fstype, dataptr, datalen [, optptr,
+        // optlen]). The SYSENT_AP wrapper passes the 6 register args directly (the C mount()
+        // libc stub does `syscall` with eax=21 and rdi/rsi/rdx/r10/r8/r9). MS_FSS|MS_DATA tells
+        // domount() that arg 4 is the fstype string; tmpfs takes no binary data.
         extern "C" { fn syscall(num: libc::c_long, ...) -> libc::c_long; }
-        syscall(21, c_s.as_ptr(), c_t.as_ptr(), 0i32, std::ptr::null::<libc::c_void>()) as i32
+        const MS_FSS: libc::c_long = 0x2;
+        const MS_DATA: libc::c_long = 0x4;
+        syscall(21, c_s.as_ptr(), c_t.as_ptr(), MS_FSS | MS_DATA, c_f.as_ptr(),
+                std::ptr::null::<libc::c_void>(), 0 as libc::c_long) as i32
+    }
+}
+
+
+/// illumos/Solaris: populate the in-kernel socket table (normally done by /sbin/soconfig -d
+/// /etc/sock2path.d from inittab). Without it socket(AF_INET, ...) returns EAFNOSUPPORT.
+/// illumos/Solaris: mount a tmpfs with MS_OVERLAY on top of an existing mount (e.g. /dev which
+/// devfs already mounted, but empty because devfsadm never ran).
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+pub unsafe fn mount_tmpfs_overlay(tgt: &str) -> i32 {
+    extern "C" { fn syscall(num: libc::c_long, ...) -> libc::c_long; }
+    let c_s = std::ffi::CString::new("swap").unwrap_or_default();
+    let c_t = std::ffi::CString::new(tgt).unwrap_or_default();
+    let c_f = std::ffi::CString::new("tmpfs").unwrap_or_default();
+    const MS_FSS: libc::c_long = 0x2;
+    const MS_DATA: libc::c_long = 0x4;
+    const MS_OVERLAY: libc::c_long = 0x80;
+    syscall(21, c_s.as_ptr(), c_t.as_ptr(), MS_FSS | MS_DATA | MS_OVERLAY, c_f.as_ptr(),
+            std::ptr::null::<libc::c_void>(), 0 as libc::c_long) as i32
+}
+
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+pub unsafe fn sockconfig_add_inet() {
+    extern "C" { fn syscall(num: libc::c_long, ...) -> libc::c_long; }
+    const SYS_SOCKCONFIG: libc::c_long = 247;
+    const ADD: libc::c_long = 0; // SOCKCONFIG_ADD_SOCK
+    // (family, type, protocol, module-or-devpath): from /etc/sock2path.d/system%2Fkernel
+    let entries: &[(i32, i32, i32, &str)] = &[
+        (2, 2, 0, "tcp"), (2, 2, 6, "tcp"),
+        (26, 2, 0, "tcp"), (26, 2, 6, "tcp"),
+        (2, 1, 0, "udp"), (2, 1, 17, "udp"),
+        (26, 1, 0, "udp"), (26, 1, 17, "udp"),
+        (2, 4, 0, "icmp"), (26, 4, 0, "icmp"),
+        (1, 2, 0, "/dev/ticotsord"), (1, 6, 0, "/dev/ticotsord"), (1, 1, 0, "/dev/ticlts"),
+    ];
+    for (fam, ty, proto, path) in entries {
+        let c = std::ffi::CString::new(*path).unwrap();
+        // errors are fine: EEXIST if already configured, ENXIO if a stream device is absent
+        let _ = syscall(SYS_SOCKCONFIG, ADD, *fam as libc::c_long, *ty as libc::c_long,
+                        *proto as libc::c_long, c.as_ptr() as libc::c_long);
     }
 }
 
@@ -108,7 +173,10 @@ pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
 
 pub fn makedev(major: u32, minor: u32) -> u64 {
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
-    { ((major as u64) << 18) | ((minor as u64) & 0x3ffff) }
+    {
+        // 64-bit illumos/Solaris dev_t: major in bits 32..63 (L_BITSMINOR=32 in <sys/sysmacros.h>).
+        ((major as u64) << 32) | ((minor as u64) & 0xffff_ffff)
+    }
     #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
     { ((major as u64) << 8) | ((minor as u64) & 0xff) | ((minor as u64 & !0xff) << 12) }
     #[cfg(target_os = "linux")]
