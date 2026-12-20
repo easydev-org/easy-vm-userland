@@ -316,13 +316,11 @@ fn pseudo_fs_bsd() {
     }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
-        // The kernel mounts devfs at /dev but with an empty (and read-only from a hsfs root)
-        // namespace. Put a writable tmpfs over /dev and recreate the character nodes with the
-        // real dev_t values from the devfs nodes under /devices; plain mknod nodes work for
-        // dld/ip/vioif (verified: opening a tmpfs mknod of 244,1 works on illumos).
-        // /dev is a devfs mounted by the kernel. On a UFS root it is writable; try mknod
-        // directly (it may be read-only on a non-writable root, then fall back to a tmpfs
-        // overlay over /dev and recreate the nodes from the devfs dev_t values).
+        // The kernel does not mount devfs over /dev when the root is a read-only hsfs ISO:
+        // /dev is just an empty directory on the ISO. Mount devfs there (like a UFS root boot
+        // does); devfsadm then creates /dev/net/*, /dev/dld, ... from /devices and opening
+        // those nodes makes the kernel attach the network drivers.
+        mount_try("devfs", "/dev", "devfs");
         illumos_dev_nodes();
         // The in-kernel socket table is empty until /sbin/soconfig runs (normally from
         // /etc/inittab). Register the standard INET/INET6 entries ourselves via sockconfig(2)
