@@ -324,6 +324,19 @@ fn pseudo_fs_bsd() {
         mount_try("tmpfs", "/tmp", "tmpfs");
         mount_try("tmpfs", "/var", "tmpfs");
         mount_try("tmpfs", "/root", "tmpfs");
+        // dlmgmtd keeps its door under /etc/svc/volatile/dladm and persists link attributes
+        // in /etc/dladm: make both writable in RAM (carry the read-only datalink.conf over).
+        let saved_dlconf = std::fs::read("/etc/dladm/datalink.conf").ok();
+        let _ = std::fs::create_dir_all("/etc/svc/volatile/dladm");
+        if unsafe { crate::sys::mount_tmpfs_overlay("/etc/svc/volatile") } != 0 {
+            log(&format!("mount tmpfs on /etc/svc/volatile failed: {}", std::io::Error::last_os_error()));
+        }
+        let _ = std::fs::create_dir_all("/etc/svc/volatile/dladm");
+        let _ = std::fs::create_dir_all("/etc/dladm");
+        if unsafe { crate::sys::mount_tmpfs_overlay("/etc/dladm") } != 0 {
+            log(&format!("mount tmpfs on /etc/dladm failed: {}", std::io::Error::last_os_error()));
+        }
+        if let Some(c) = saved_dlconf { let _ = std::fs::write("/etc/dladm/datalink.conf", c); }
         illumos_dev_nodes();
         // The in-kernel socket table is empty until /sbin/soconfig runs (normally from
         // /etc/inittab). Register the standard INET/INET6 entries ourselves via sockconfig(2)
@@ -615,6 +628,22 @@ pub fn run_pid1() -> i32 {
         // On illumos/Solaris the kernel's devfs provides /dev/dld + /dev/net/<link>; the native
         // ipadm tool is the reliable way to plumb the interface (our own DLPI socket code is a
         // fallback). It needs a real /dev, which the kernel mounted on /dev already.
+        // The GLDv3 datalink layer (dld) requires the dlmgmtd daemon to have registered the
+        // datalink (dld's dls_devnet_hold_by_dev() returns ENOENT without it), which is also
+        // what makes opening /dev/net/<link> or /devices/...:<link> attach the MAC driver.
+        if exists("/sbin/dlmgmtd") && !exists("/etc/svc/volatile/dladm/dlmgmt_door") {
+            let _ = std::fs::create_dir_all("/etc/svc/volatile/dladm");
+            match unsafe { raw_spawn("/sbin/dlmgmtd", &["dlmgmtd"]) } {
+                Ok(pid) => log(&format!("dlmgmtd started pid={}", pid)),
+                Err(e) => log(&format!("dlmgmtd spawn failed: {}", e)),
+            }
+            for i in 0..40 {
+                if exists("/etc/svc/volatile/dladm/dlmgmt_door") { break }
+                if i == 20 { log("waiting for dlmgmtd door"); }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            log(&format!("dlmgmtd door={}", exists("/etc/svc/volatile/dladm/dlmgmt_door")));
+        }
         let iface = crate::dhcp::detect_iface().unwrap_or_else(|| "vioif0".to_string());
         log(&format!("illumos iface={}", iface));
         // Open /dev/dld first: this loads the dld (datalink) module and triggers MAC device
