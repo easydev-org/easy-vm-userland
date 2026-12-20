@@ -752,15 +752,9 @@ pub fn run_pid1() -> i32 {
             exists("/dev/dld"),
             std::fs::read_dir("/dev/net").ok().map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>()),
             std::fs::read_dir("/dev").ok().map(|r| r.flatten().take(40).map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>())));
-        // Make sure dhcpagent is running (ipadm create-addr -T dhcp starts it via svc, which
-        // we do not have; the agent needs its config files and a writable /etc/dhcp + /var/run).
-        if exists("/sbin/dhcpagent") && !exists("/var/run/dhcpagent.pid") {
-            let _ = std::fs::create_dir_all("/etc/dhcp");
-            let _ = std::fs::create_dir_all("/var/run");
-            unsafe { let _ = raw_spawn("/sbin/dhcpagent", &["dhcpagent", "-f"]); }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            log(&format!("dhcpagent pidfile={}", exists("/var/run/dhcpagent.pid")));
-        }
+        // dhcpagent is started by ipadm itself (dhcp_start_agent: execl /sbin/dhcpagent inside
+        // a contract template). We must not pre-start it: a second instance fails to bind its
+        // IPC port. /etc/dhcp must be writable for the agent's lease cache + duid.
         let r1 = std::process::Command::new("/sbin/ipadm").args(["create-if", "-t", &iface]).status();
         log(&format!("ipadm create-if: {:?}", r1));
         let addr = format!("{}/v4", iface);
