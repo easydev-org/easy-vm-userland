@@ -445,6 +445,14 @@ unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
 
 fn start_agent() {
     if exists("/var/run/fileos-agent.pid") { return }
+    #[cfg(target_os = "openbsd")]
+    if exists("/usr/bin/mfsthr2") {
+        if let Ok(o) = std::process::Command::new("/usr/bin/mfsthr2").output() {
+            log(&format!("mfsthr2: {} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
+        } else {
+            log("mfsthr2 failed to run");
+        }
+    }
     let candidates = [
         "/usr/local/bin/easy-hypervisor-agent",
         "/opt/easyfsmod/bin/easy-hypervisor-agent",
