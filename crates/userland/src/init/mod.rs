@@ -105,6 +105,7 @@ fn openbsd_mount_mfs(tgt: &str) {
     for _ in 0..200 {
         if let Ok(_) = std::fs::File::create(&probe) {
             let _ = std::fs::remove_file(&probe);
+            log(&format!("mfs mounted on {}", tgt));
             return;
         }
         let mut st: libc::c_int = 0;
@@ -301,9 +302,11 @@ fn pseudo_fs_bsd() {
         unsafe {
             let mut rl: libc::rlimit = std::mem::zeroed();
             if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+                log(&format!("openbsd nofile cur={} max={}", rl.rlim_cur, rl.rlim_max));
                 if rl.rlim_cur < 1024 {
                     rl.rlim_cur = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max >= 1024 { 1024 } else { rl.rlim_max };
-                    libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+                    let sr = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+                    log(&format!("openbsd setrlimit r={} cur={}", sr, rl.rlim_cur));
                 }
             }
         }
