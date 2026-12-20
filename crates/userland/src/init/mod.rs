@@ -80,6 +80,42 @@ fn mount_try(src: &str, tgt: &str, fstype: &str) {
     }
 }
 
+
+/// OpenBSD: mount an mfs on `tgt` in a forked child (which becomes the mfs server), and wait
+/// until the mount is visible in the parent.
+#[cfg(target_os = "openbsd")]
+fn openbsd_mount_mfs(tgt: &str) {
+    mkdir(tgt);
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        log(&format!("mfs fork failed: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    if pid == 0 {
+        let r = unsafe { crate::sys::mount("mfs", tgt, "mfs") };
+        if r != 0 {
+            log(&format!("mount mfs on {} type mfs failed: {}", tgt, std::io::Error::last_os_error()));
+            unsafe { libc::_exit(1) };
+        }
+        // The mount syscall normally does not return; if it does, keep serving.
+        loop { unsafe { libc::pause() }; }
+    }
+    // Parent: poll until a file can be created in tgt (mount completed) or the child dies.
+    let probe = format!("{}/.fileos-mfs-probe", tgt);
+    for _ in 0..200 {
+        if let Ok(_) = std::fs::File::create(&probe) {
+            let _ = std::fs::remove_file(&probe);
+            return;
+        }
+        let mut st: libc::c_int = 0;
+        if unsafe { libc::waitpid(pid, &mut st as *mut libc::c_int, libc::WNOHANG) } == pid {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    log(&format!("mfs mount on {} did not complete", tgt));
+}
+
 fn make_dev_nodes() {
     // minimal static nodes needed before devtmpfs/devfs is available (Linux)
     mkdir("/dev");
@@ -253,12 +289,13 @@ fn pseudo_fs_bsd() {
     }
     #[cfg(target_os = "openbsd")]
     {
-        // OpenBSD has mfs (no tmpfs). Each mount needs a separate mfs device, and mfs takes a
-        // struct mfs_args{fspec="swap"} data pointer (see sys.rs).
-        mount_try("mfs", "/tmp", "mfs");
-        mount_try("mfs", "/var", "mfs");
-        mount_try("mfs", "/root", "mfs");
-        mount_try("mfs", "/etc", "mfs");
+        // OpenBSD has mfs (no tmpfs). mfs takes a struct mfs_args data pointer and a
+        // newfs-formatted backing store (see sys.rs). mount(2) for mfs never returns: the
+        // calling process becomes the mfs server loop (like native mount_mfs), so each mount
+        // runs in a forked child that stays resident; the parent waits for the mount to appear.
+        for tgt in ["/tmp", "/var", "/root", "/etc"] {
+            openbsd_mount_mfs(tgt);
+        }
         // OpenBSD's default RLIMIT_NOFILE is 128, too small for the agent's worker threads and
         // sockets; raise it to 1024 if permitted.
         unsafe {
