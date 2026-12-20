@@ -320,14 +320,15 @@ fn pseudo_fs_bsd() {
         // empty (nodes are created by devfsadm from /devices). devfsadm cannot be replaced by
         // mknod on a tmpfs: opening a mknod'd node only works if specfs can attach the driver,
         // which needs the /devices devinfo node to exist first.
+        // Mount the writable tmpfs dirs first: devfsadm writes its log/scratch to /tmp.
+        mount_try("tmpfs", "/tmp", "tmpfs");
+        mount_try("tmpfs", "/var", "tmpfs");
+        mount_try("tmpfs", "/root", "tmpfs");
         illumos_dev_nodes();
         // The in-kernel socket table is empty until /sbin/soconfig runs (normally from
         // /etc/inittab). Register the standard INET/INET6 entries ourselves via sockconfig(2)
         // so socket() works without any native /sbin binaries.
         unsafe { crate::sys::sockconfig_add_inet(); }
-        mount_try("tmpfs", "/tmp", "tmpfs");
-        mount_try("tmpfs", "/var", "tmpfs");
-        mount_try("tmpfs", "/root", "tmpfs");
     }
     #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
     make_dev_nodes();
@@ -358,7 +359,7 @@ fn illumos_dev_nodes() {
     if exists("/usr/sbin/devfsadm") {
         // std::process::Command cannot be used before /dev/null exists; fork+execve inherits
         // our console fds 0..2.
-        for args in [&["-c", "net"][..], &["-i", "vioif"][..]] {
+        for args in [&["-v", "-c", "net"][..], &["-v", "-i", "vioif"][..]] {
             unsafe {
                 let pid = libc::fork();
                 if pid == 0 {
@@ -377,11 +378,16 @@ fn illumos_dev_nodes() {
                     let mut st: libc::c_int = 0;
                     libc::waitpid(pid, &mut st as *mut libc::c_int, 0);
                     let o = std::fs::read_to_string("/tmp/devfsadm.log").unwrap_or_default();
-                    let tail: String = o.lines().rev().take(4).collect::<Vec<_>>().join(" | ");
+                    let tail: String = o.lines().rev().take(8).collect::<Vec<_>>().join(" | ");
                     log(&format!("devfsadm {:?} exit={} out={}", args, st, tail));
                 }
             }
         }
+    }
+    for d in ["/dev", "/dev/net", "/devices/pci@0,0"] {
+        let names: Vec<String> = std::fs::read_dir(d).map(|rd| rd.flatten().take(24)
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        log(&format!("ls {} = {:?}", d, names));
     }
 }
 
