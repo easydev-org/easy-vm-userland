@@ -453,6 +453,30 @@ fn start_agent() {
             log("mfsthr2 failed to run");
         }
     }
+    #[cfg(target_os = "openbsd")]
+    if exists("/usr/bin/thr2m") {
+        if let Ok(o) = std::process::Command::new("/usr/bin/thr2m").output() {
+            log(&format!("thr2m: {} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
+        } else {
+            log("thr2m failed to run");
+        }
+    }
+    #[cfg(target_os = "openbsd")]
+    if exists("/usr/bin/ln2") {
+        // diagnostic: listener on 127.0.0.1:5555 + agent against it with backtrace
+        let _ = std::process::Command::new("/usr/bin/ln2").arg("5555").spawn();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut cmd = std::process::Command::new("/usr/local/bin/easy-hypervisor-agent");
+        cmd.args(["-connect", "127.0.0.1:5555"]);
+        cmd.env("RUST_BACKTRACE", "1");
+        match cmd.spawn() {
+            Ok(ch) => {
+                log(&format!("diag agent pid={}", ch.id()));
+                std::thread::sleep(std::time::Duration::from_millis(3000));
+            }
+            Err(e) => log(&format!("diag agent spawn failed: {}", e)),
+        }
+    }
     let candidates = [
         "/usr/local/bin/easy-hypervisor-agent",
         "/opt/easyfsmod/bin/easy-hypervisor-agent",
