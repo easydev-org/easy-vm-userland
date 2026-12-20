@@ -66,14 +66,31 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
             fn mount(_type: *const libc::c_char, dir: *const libc::c_char, flags: libc::c_int, data: *const libc::c_void) -> libc::c_int;
         }
         if fstype == "mfs" {
-            // mfs takes the swap device or the string "swap" as its data argument; NULL gives
-            // EFAULT and a non-existent device gives ENXIO ("Device not configured").
-            for dev in [&b"swap\0"[..], &b"/dev/sd0b\0"[..], &b"/dev/sd0c\0"[..]] {
-                if mount(c_f.as_ptr(), c_t.as_ptr(), 0, dev.as_ptr() as *const libc::c_void) == 0 {
-                    return 0;
-                }
-            }
-            return -1;
+            // OpenBSD mfs data is struct mfs_args { char *fspec; struct export_args export_info;
+            // caddr_t base; u_long size; }. fspec names the swap device ("swap" or /dev/sd0b);
+            // base=NULL lets the kernel allocate the memory.
+            #[repr(C)]
+            struct Xucred { version: u32, uid: u32, ngroups: u32, gids: [u32; 16] }
+            #[repr(C)]
+            struct ExportArgs { ex_flags: i32, ex_root: u32, ex_anon: Xucred,
+                                ex_addr: *const libc::c_void, ex_addrlen: i32,
+                                ex_mask: *const libc::c_void, ex_masklen: i32 }
+            #[repr(C)]
+            struct MfsArgs { fspec: *const libc::c_char, export_info: ExportArgs,
+                             base: *mut libc::c_void, size: libc::c_ulong }
+            let fspec = b"swap\0";
+            let mut args = MfsArgs { fspec: fspec.as_ptr() as *const libc::c_char,
+                                     export_info: ExportArgs {
+                                         ex_flags: 0, ex_root: 0,
+                                         ex_anon: Xucred { version: 0, uid: 0, ngroups: 0, gids: [0; 16] },
+                                         ex_addr: std::ptr::null(), ex_addrlen: 0,
+                                         ex_mask: std::ptr::null(), ex_masklen: 0 },
+                                     base: std::ptr::null_mut(),
+                                     size: 0 };
+            let r = mount(c_f.as_ptr(), c_t.as_ptr(), 0, &mut args as *mut MfsArgs as *const libc::c_void);
+            if r == 0 { return 0; }
+            // fall back to passing a plain "swap" string (older kernels)
+            return mount(c_f.as_ptr(), c_t.as_ptr(), 0, fspec.as_ptr() as *const libc::c_void);
         }
         mount(c_f.as_ptr(), c_t.as_ptr(), 0, c_s.as_ptr() as *const libc::c_void)
     }
