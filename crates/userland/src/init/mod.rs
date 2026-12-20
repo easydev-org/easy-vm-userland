@@ -337,6 +337,15 @@ fn pseudo_fs_bsd() {
             log(&format!("mount tmpfs on /etc/dladm failed: {}", std::io::Error::last_os_error()));
         }
         if let Some(c) = saved_dlconf { let _ = std::fs::write("/etc/dladm/datalink.conf", c); }
+        // dhcpagent stores its per-interface lease cache and DUID/IAID under /etc/dhcp; overlay
+        // that directory with tmpfs and carry the read-only config files over.
+        let dhcp_files: Vec<(String, Vec<u8>)> = ["inittab", "inittab6", "duid", "iaid"]
+            .iter().filter_map(|n| std::fs::read(format!("/etc/dhcp/{}", n)).ok().map(|d| (n.to_string(), d))).collect();
+        let _ = std::fs::create_dir_all("/etc/dhcp");
+        if unsafe { crate::sys::mount_tmpfs_overlay("/etc/dhcp") } != 0 {
+            log(&format!("mount tmpfs on /etc/dhcp failed: {}", std::io::Error::last_os_error()));
+        }
+        for (n, d) in dhcp_files { let _ = std::fs::write(format!("/etc/dhcp/{}", n), d); }
         illumos_dev_nodes();
         // The in-kernel socket table is empty until /sbin/soconfig runs (normally from
         // /etc/inittab). Register the standard INET/INET6 entries ourselves via sockconfig(2)
