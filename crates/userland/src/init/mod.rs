@@ -700,12 +700,12 @@ pub fn run_pid1() -> i32 {
                 Err(e) => log(&format!("dlmgmtd spawn failed: {}", e)),
             }
             let mut st: libc::c_int = 0;
-            for i in 0..40 {
-                if exists("/etc/svc/volatile/dladm/dlmgmt_door") || exists("/system/volatile/dladm/dlmgmt_door") { break }
-                if i == 20 { log("waiting for dlmgmtd door"); }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
             if let Ok(pid) = started {
+                for i in 0..40 {
+                    if exists("/etc/svc/volatile/dladm/dlmgmt_door") || exists("/system/volatile/dladm/dlmgmt_door") { break }
+                    if i == 20 { log("waiting for dlmgmtd door"); }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
                 let r = unsafe { libc::waitpid(pid as i32, &mut st as *mut libc::c_int, libc::WNOHANG) };
                 log(&format!("dlmgmtd waitpid={} st={}", r, st));
             }
