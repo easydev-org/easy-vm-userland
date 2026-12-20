@@ -819,6 +819,19 @@ pub fn run_pid1() -> i32 {
         // dhcpagent is started by ipadm itself (dhcp_start_agent: execl /sbin/dhcpagent inside
         // a contract template). We must not pre-start it: a second instance fails to bind its
         // IPC port. /etc/dhcp must be writable for the agent's lease cache + duid.
+        // Loopback must be plumbed/up before dhcpagent can bind its IPC socket on 127.0.0.1:4999.
+        if exists("/sbin/ifconfig") {
+            let _ = std::process::Command::new("/sbin/ifconfig").args(["lo0", "plumb"]).status();
+            let _ = std::process::Command::new("/sbin/ifconfig").args(["lo0", "127.0.0.1", "up"]).status();
+        }
+        if exists("/sbin/ipadm") {
+            let o = std::process::Command::new("/sbin/ipadm").args(["show-if"]).output();
+            if let Ok(o) = o { log(&format!("ipadm show-if: {}", String::from_utf8_lossy(&o.stdout).replace('\n', " | "))); }
+        }
+        if let Ok(m) = std::fs::read_to_string("/etc/mnttab") {
+            log(&format!("mnttab: {}", m.replace('\n', " | ")));
+        }
+        log(&format!("ls /system/contract: {:?}", std::fs::read_dir("/system/contract").map(|r| r.flatten().take(10).map(|e| e.file_name().to_string_lossy().to_string()).collect::<Vec<_>>())));
         let r1 = std::process::Command::new("/sbin/ipadm").args(["create-if", "-t", &iface]).status();
         log(&format!("ipadm create-if: {:?}", r1));
         let addr = format!("{}/v4", iface);
