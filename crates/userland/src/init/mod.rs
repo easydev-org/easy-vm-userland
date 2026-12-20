@@ -670,6 +670,46 @@ pub fn run_pid1() -> i32 {
         // On illumos/Solaris the kernel's devfs provides /dev/dld + /dev/net/<link>; the native
         // ipadm tool is the reliable way to plumb the interface (our own DLPI socket code is a
         // fallback). It needs a real /dev, which the kernel mounted on /dev already.
+        // Solaris 11's dlmgmtd/ipmgmtd store their datalink configuration in the SMF repository
+        // and require svc.configd (repository_door at /system/volatile/repository_door); without
+        // it they fail to initialize and never create their own doors. Start svc.configd on a
+        // writable copy of /etc/svc/repository.db (the ISO root is read-only).
+        if exists("/lib/svc/bin/svc.configd") && exists("/etc/svc/repository.db")
+            && !exists("/system/volatile/repository_door") {
+            let repo = std::fs::read("/etc/svc/repository.db").ok();
+            let _ = std::fs::create_dir_all("/etc/svc");
+            if unsafe { crate::sys::mount_tmpfs_overlay("/etc/svc") } != 0 {
+                log(&format!("mount tmpfs on /etc/svc failed: {}", std::io::Error::last_os_error()));
+            }
+            if let Some(r) = repo { let _ = std::fs::write("/etc/svc/repository.db", r); }
+            let _ = std::fs::create_dir_all("/system/volatile");
+            let started: Result<u32, std::io::Error> = unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    let prog = std::ffi::CString::new("/lib/svc/bin/svc.configd").unwrap();
+                    let arg1 = std::ffi::CString::new("svc.configd").unwrap();
+                    let arg2 = std::ffi::CString::new("-r").unwrap();
+                    let arg3 = std::ffi::CString::new("/etc/svc/repository.db").unwrap();
+                    let env1 = std::ffi::CString::new("PATH=/sbin:/usr/sbin:/bin:/usr/bin").unwrap();
+                    let argv = [arg1.as_ptr(), arg2.as_ptr(), arg3.as_ptr(), std::ptr::null()];
+                    let envp = [env1.as_ptr(), std::ptr::null()];
+                    libc::chdir(b"/\0".as_ptr() as *const libc::c_char);
+                    libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                    libc::_exit(127);
+                } else if pid > 0 { Ok(pid as u32) } else { Err(std::io::Error::last_os_error()) }
+            };
+            match started {
+                Ok(pid) => {
+                    log(&format!("svc.configd started pid={}", pid));
+                    for _ in 0..50 {
+                        if exists("/system/volatile/repository_door") { break }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    log(&format!("repository_door={}", exists("/system/volatile/repository_door")));
+                }
+                Err(e) => log(&format!("svc.configd spawn failed: {}", e)),
+            }
+        }
         // The GLDv3 datalink layer (dld) requires the dlmgmtd daemon to have registered the
         // datalink (dld's dls_devnet_hold_by_dev() returns ENOENT without it), which is also
         // what makes opening /dev/net/<link> or /devices/...:<link> attach the MAC driver.
