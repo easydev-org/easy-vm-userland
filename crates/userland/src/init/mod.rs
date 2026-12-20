@@ -445,6 +445,30 @@ fn illumos_dev_nodes() {
     let mut netdevs = Vec::new();
     walk(Path::new("/devices"), 0, &mut netdevs);
     for (name, devpath) in netdevs { mk(&format!("net/{}", name), &devpath); }
+    // No devinfo minor nodes for the NIC yet (the driver attaches on first open of its dev_t).
+    // Create /dev/net/<driver>0 with the driver's major from /etc/name_to_major and MAC minor 1
+    // (GLDv3 network devices use minor = instance + 1); opening it makes the kernel attach the
+    // driver and register the MAC, after which dladm/ipadm work.
+    if netdevs.is_empty() {
+        if let Ok(map) = std::fs::read_to_string("/etc/name_to_major") {
+            for drv in ["vioif", "e1000g", "virtio"] {
+                if let Some(maj) = map.lines().find_map(|l| {
+                    let mut it = l.split_whitespace();
+                    if it.next() == Some(drv) { it.next().and_then(|n| n.parse::<u32>().ok()) } else { None }
+                }) {
+                    let name = format!("net/{}0", drv);
+                    let p = format!("/dev/{}", name);
+                    let _ = std::fs::create_dir_all("/dev/net");
+                    if let Ok(c) = crate::os::cstr(&p) {
+                        let _ = std::fs::remove_file(&p);
+                        let dev = ((maj as u64) << 32) | 1;
+                        unsafe { libc::mknod(c.as_ptr(), (libc::S_IFCHR | 0o666) as libc::mode_t, dev) };
+                        log(&format!("mknod {} major={} minor=1", p, maj));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// fork()+execve() the agent directly (no std::process machinery). stdio: console if available.
