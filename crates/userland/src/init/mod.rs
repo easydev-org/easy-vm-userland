@@ -341,10 +341,14 @@ fn pseudo_fs_bsd() {
         // path first, then mount ctfs/procfs over it.
         let _ = std::fs::create_dir_all("/system/contract");
         let _ = std::fs::create_dir_all("/proc");
-        unsafe { crate::sys::mount_tmpfs_overlay("/system/contract"); }
-        unsafe { crate::sys::mount_tmpfs_overlay("/proc"); }
+        let o1 = unsafe { crate::sys::mount_tmpfs_overlay("/system/contract") };
+        let o2 = unsafe { crate::sys::mount_tmpfs_overlay("/proc") };
+        log(&format!("tmpfs overlay contract={} err={} proc={} err={}", o1, std::io::Error::last_os_error(), o2, std::io::Error::last_os_error()));
         mount_try("ctfs", "/system/contract", "ctfs");
         mount_try("proc", "/proc", "proc");
+        // second attempt after modules are surely installed
+        let r = unsafe { crate::sys::mount("ctfs", "/system/contract", "ctfs") };
+        log(&format!("mount ctfs retry={} err={}", r, std::io::Error::last_os_error()));
         // dlmgmtd keeps its door under /etc/svc/volatile/dladm and persists link attributes
         // in /etc/dladm: make both writable in RAM (carry the read-only datalink.conf over).
         let saved_dlconf = std::fs::read("/etc/dladm/datalink.conf").ok();
