@@ -563,6 +563,18 @@ pub fn run_pid1() -> i32 {
                 if i == 4 { log("waiting for vioif0 after /dev/dld open"); }
             }
             log(&format!("vioif0 openable={}", md_ready));
+            // Diagnostics: try opening the devfs minor through the devfsadm symlink /dev/<iface>
+            for p in ["/dev/vioif0", "/dev/vioif", "/dev/dld"] {
+                if let Ok(c) = crate::os::cstr(p) {
+                    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
+                    let e = std::io::Error::last_os_error();
+                    log(&format!("diag open {} => fd={} err={}", p, fd, e));
+                    if fd >= 0 { unsafe { libc::close(fd); } }
+                }
+            }
+            let lsdev: Vec<String> = std::fs::read_dir("/devices/pci@0,0").map(|rd| rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+            log(&format!("ls /devices/pci@0,0 = {:?}", lsdev));
             let _ = path.as_bytes();
             for tool in ["/sbin/dladm", "/sbin/ipadm"] {
                 if exists(tool) {
