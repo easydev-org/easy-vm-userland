@@ -444,12 +444,13 @@ fn illumos_dev_nodes() {
     }
     let mut netdevs = Vec::new();
     walk(Path::new("/devices"), 0, &mut netdevs);
+    let have_net = !netdevs.is_empty();
     for (name, devpath) in netdevs { mk(&format!("net/{}", name), &devpath); }
     // No devinfo minor nodes for the NIC yet (the driver attaches on first open of its dev_t).
     // Create /dev/net/<driver>0 with the driver's major from /etc/name_to_major and MAC minor 1
     // (GLDv3 network devices use minor = instance + 1); opening it makes the kernel attach the
     // driver and register the MAC, after which dladm/ipadm work.
-    if netdevs.is_empty() {
+    if !have_net {
         if let Ok(map) = std::fs::read_to_string("/etc/name_to_major") {
             for drv in ["vioif", "e1000g", "virtio"] {
                 if let Some(maj) = map.lines().find_map(|l| {
