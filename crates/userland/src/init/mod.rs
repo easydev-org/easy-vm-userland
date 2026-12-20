@@ -633,7 +633,24 @@ pub fn run_pid1() -> i32 {
         // what makes opening /dev/net/<link> or /devices/...:<link> attach the MAC driver.
         if exists("/sbin/dlmgmtd") && !exists("/etc/svc/volatile/dladm/dlmgmt_door") {
             let _ = std::fs::create_dir_all("/etc/svc/volatile/dladm");
-            match unsafe { raw_spawn("/sbin/dlmgmtd", &["dlmgmtd"]) } {
+            // dlmgmtd refuses to run outside an SMF-managed service unless SMF_FMRI is set;
+            // it also daemonizes (fork + setsid), so fork/exec directly with that environment.
+            let started: Result<u32, std::io::Error> = unsafe {
+                let pid = libc::fork();
+                if pid == 0 {
+                    let prog = std::ffi::CString::new("/sbin/dlmgmtd").unwrap();
+                    let arg1 = std::ffi::CString::new("dlmgmtd").unwrap();
+                    let arg2 = std::ffi::CString::new("dlmgmtd").unwrap();
+                    let env1 = std::ffi::CString::new("SMF_FMRI=svc:/network/datalink-management:default").unwrap();
+                    let env2 = std::ffi::CString::new("PATH=/sbin:/usr/sbin:/bin:/usr/bin").unwrap();
+                    let argv = [arg1.as_ptr(), std::ptr::null()];
+                    let envp = [env1.as_ptr(), env2.as_ptr(), std::ptr::null()];
+                    libc::chdir(b"/\0".as_ptr() as *const libc::c_char);
+                    libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                    libc::_exit(127);
+                } else if pid > 0 { Ok(pid as u32) } else { Err(std::io::Error::last_os_error()) }
+            };
+            match started {
                 Ok(pid) => log(&format!("dlmgmtd started pid={}", pid)),
                 Err(e) => log(&format!("dlmgmtd spawn failed: {}", e)),
             }
