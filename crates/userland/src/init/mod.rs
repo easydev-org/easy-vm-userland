@@ -685,10 +685,10 @@ pub fn run_pid1() -> i32 {
                     if fd >= 0 { libc::dup2(fd, 1); libc::dup2(fd, 2); }
                     let prog = std::ffi::CString::new("/sbin/dlmgmtd").unwrap();
                     let arg1 = std::ffi::CString::new("dlmgmtd").unwrap();
-                    let arg2 = std::ffi::CString::new("dlmgmtd").unwrap();
+                    let arg2 = std::ffi::CString::new("-d").unwrap();
                     let env1 = std::ffi::CString::new("SMF_FMRI=svc:/network/datalink-management:default").unwrap();
                     let env2 = std::ffi::CString::new("PATH=/sbin:/usr/sbin:/bin:/usr/bin").unwrap();
-                    let argv = [arg1.as_ptr(), std::ptr::null()];
+                    let argv = [arg1.as_ptr(), arg2.as_ptr(), std::ptr::null()];
                     let envp = [env1.as_ptr(), env2.as_ptr(), std::ptr::null()];
                     libc::chdir(b"/\0".as_ptr() as *const libc::c_char);
                     libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
@@ -699,10 +699,15 @@ pub fn run_pid1() -> i32 {
                 Ok(pid) => log(&format!("dlmgmtd started pid={}", pid)),
                 Err(e) => log(&format!("dlmgmtd spawn failed: {}", e)),
             }
+            let mut st: libc::c_int = 0;
             for i in 0..40 {
                 if exists("/etc/svc/volatile/dladm/dlmgmt_door") || exists("/system/volatile/dladm/dlmgmt_door") { break }
                 if i == 20 { log("waiting for dlmgmtd door"); }
                 std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if let Ok(pid) = started {
+                let r = unsafe { libc::waitpid(pid as i32, &mut st as *mut libc::c_int, libc::WNOHANG) };
+                log(&format!("dlmgmtd waitpid={} st={}", r, st));
             }
             log(&format!("dlmgmtd door={} /system/volatile={} log={}", exists("/etc/svc/volatile/dladm/dlmgmt_door"), exists("/system/volatile/dladm/dlmgmt_door"), std::fs::read_to_string("/tmp/dlmgmtd.log").unwrap_or_default().replace('\n', " | ")));
         }
@@ -719,9 +724,10 @@ pub fn run_pid1() -> i32 {
                     if fd >= 0 { libc::dup2(fd, 1); libc::dup2(fd, 2); }
                     let prog = std::ffi::CString::new("/lib/inet/ipmgmtd").unwrap();
                     let arg1 = std::ffi::CString::new("ipmgmtd").unwrap();
+                    let argf = std::ffi::CString::new("-f").unwrap();
                     let env1 = std::ffi::CString::new("SMF_FMRI=svc:/network/ip-interface-management:default").unwrap();
                     let env2 = std::ffi::CString::new("PATH=/sbin:/usr/sbin:/bin:/usr/bin").unwrap();
-                    let argv = [arg1.as_ptr(), std::ptr::null()];
+                    let argv = [arg1.as_ptr(), argf.as_ptr(), std::ptr::null()];
                     let envp = [env1.as_ptr(), env2.as_ptr(), std::ptr::null()];
                     libc::chdir(b"/\0".as_ptr() as *const libc::c_char);
                     libc::execve(prog.as_ptr(), argv.as_ptr(), envp.as_ptr());
