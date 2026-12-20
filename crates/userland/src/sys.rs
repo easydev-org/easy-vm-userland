@@ -79,18 +79,24 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
             struct MfsArgs { fspec: *const libc::c_char, export_info: ExportArgs,
                              base: *mut libc::c_void, size: libc::c_ulong }
             let fspec = b"swap\0";
+            // mfs_mount uses args->base/args->size as the userspace backing store (the kernel
+            // copyin/copyout's the filesystem image there, like native mount_mfs's mmap). A NULL
+            // base makes the very first superblock read fail with EFAULT.
+            let size: usize = 16 * 1024 * 1024;
+            let base = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE,
+                                  libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0);
+            if base == libc::MAP_FAILED { return -1; }
             let mut args = MfsArgs { fspec: fspec.as_ptr() as *const libc::c_char,
                                      export_info: ExportArgs {
                                          ex_flags: 0, ex_root: 0,
                                          ex_anon: Xucred { version: 0, uid: 0, ngroups: 0, gids: [0; 16] },
                                          ex_addr: std::ptr::null(), ex_addrlen: 0,
                                          ex_mask: std::ptr::null(), ex_masklen: 0 },
-                                     base: std::ptr::null_mut(),
-                                     size: 0 };
+                                     base,
+                                     size: size as libc::c_ulong };
             let r = mount(c_f.as_ptr(), c_t.as_ptr(), 0, &mut args as *mut MfsArgs as *const libc::c_void);
-            if r == 0 { return 0; }
-            // fall back to passing a plain "swap" string (older kernels)
-            return mount(c_f.as_ptr(), c_t.as_ptr(), 0, fspec.as_ptr() as *const libc::c_void);
+            if r != 0 { libc::munmap(base, size); }
+            r
         }
         mount(c_f.as_ptr(), c_t.as_ptr(), 0, c_s.as_ptr() as *const libc::c_void)
     }

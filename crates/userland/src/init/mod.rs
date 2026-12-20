@@ -253,11 +253,23 @@ fn pseudo_fs_bsd() {
     }
     #[cfg(target_os = "openbsd")]
     {
-        // OpenBSD has mfs (no tmpfs): tmp /var /root /etc each get an mfs backed by the swap device
+        // OpenBSD has mfs (no tmpfs). Each mount needs a separate mfs device, and mfs takes a
+        // struct mfs_args{fspec="swap"} data pointer (see sys.rs).
         mount_try("mfs", "/tmp", "mfs");
         mount_try("mfs", "/var", "mfs");
         mount_try("mfs", "/root", "mfs");
         mount_try("mfs", "/etc", "mfs");
+        // OpenBSD's default RLIMIT_NOFILE is 128, too small for the agent's worker threads and
+        // sockets; raise it to 1024 if permitted.
+        unsafe {
+            let mut rl: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+                if rl.rlim_cur < 1024 {
+                    rl.rlim_cur = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max >= 1024 { 1024 } else { rl.rlim_max };
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+                }
+            }
+        }
     }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
