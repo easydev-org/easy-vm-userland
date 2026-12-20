@@ -158,6 +158,21 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
 }
 
 
+/// illumos/Solaris: load a kernel module by path (modctl(MODLOAD, 0, path, &id)).
+/// Needed because the kernel's own autoload for filesystem modules (ctfs/procfs) calls modload()
+/// with the module search path, which only works when /kernel is reachable via the kernel's
+/// module path; calling modload with the full path explicitly is robust on an ISO root.
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+pub unsafe fn modload_path(path: &str) -> i32 {
+    extern "C" { fn syscall(num: libc::c_long, ...) -> libc::c_long; }
+    const SYS_MODCTL: libc::c_long = 152;
+    const MODLOAD: libc::c_long = 0;
+    let c = std::ffi::CString::new(path).unwrap_or_default();
+    let mut id: libc::c_int = -1;
+    syscall(SYS_MODCTL, MODLOAD, 0 as libc::c_long, c.as_ptr() as libc::c_long,
+            &mut id as *mut libc::c_int as libc::c_long) as i32
+}
+
 /// illumos/Solaris: populate the in-kernel socket table (normally done by /sbin/soconfig -d
 /// /etc/sock2path.d from inittab). Without it socket(AF_INET, ...) returns EAFNOSUPPORT.
 /// illumos/Solaris: mount a tmpfs with MS_OVERLAY on top of an existing mount (e.g. /dev which

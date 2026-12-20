@@ -326,6 +326,15 @@ fn pseudo_fs_bsd() {
         mount_try("tmpfs", "/root", "tmpfs");
         // ctfs: dhcpagent is started by ipadm inside a process contract template
         // (/system/contract/process/template), so ctfs must be mounted beforehand.
+        // The kernel's fs autoload uses the module path; load these two explicitly by path
+        // (modctl MODLOAD) before mounting, since on a from-scratch ISO root the module path
+        // lookup can fail (mount then returns EINVAL).
+        for m in ["/kernel/fs/amd64/ctfs", "/kernel/fs/amd64/procfs"] {
+            if exists(m) {
+                let r = unsafe { crate::sys::modload_path(m) };
+                log(&format!("modload {} => {}", m, r));
+            }
+        }
         mount_try("ctfs", "/system/contract", "ctfs");
         mount_try("proc", "/proc", "proc");
         // dlmgmtd keeps its door under /etc/svc/volatile/dladm and persists link attributes
