@@ -316,11 +316,10 @@ fn pseudo_fs_bsd() {
     }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
-        // The kernel does not mount devfs over /dev when the root is a read-only hsfs ISO:
-        // /dev is just an empty directory on the ISO. Mount devfs there (like a UFS root boot
-        // does); devfsadm then creates /dev/net/*, /dev/dld, ... from /devices and opening
-        // those nodes makes the kernel attach the network drivers.
-        mount_try("devfs", "/dev", "devfs");
+        // The kernel mounts devfs at /dev and sdev at /devices right after root; /dev starts
+        // empty (nodes are created by devfsadm from /devices). devfsadm cannot be replaced by
+        // mknod on a tmpfs: opening a mknod'd node only works if specfs can attach the driver,
+        // which needs the /devices devinfo node to exist first.
         illumos_dev_nodes();
         // The in-kernel socket table is empty until /sbin/soconfig runs (normally from
         // /etc/inittab). Register the standard INET/INET6 entries ourselves via sockconfig(2)
@@ -356,24 +355,35 @@ fn illumos_dev_nodes() {
         // std::process::Command cannot be used before devfsadm has created /dev/null (Command
         // opens /dev/null for the child's stdin and returns ENOENT otherwise). fork+execve
         // inherits our console fds 0..2, so run devfsadm that way and wait for it.
-        for args in [&["-c", "net"][..], &["-i", "vioif"][..]] {
+        for args in [&["-c", "net", "-v"][..], &["-i", "vioif", "-v"][..]] {
             unsafe {
                 let pid = libc::fork();
                 if pid == 0 {
+                    // capture stdout/stderr into a file in /tmp (tmpfs), then parent logs it
                     let prog = std::ffi::CString::new("/usr/sbin/devfsadm").unwrap();
                     let mut cargs: Vec<std::ffi::CString> = vec![prog.clone()];
                     for a in args { cargs.push(std::ffi::CString::new(*a).unwrap()); }
                     let mut ptrs: Vec<*const libc::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
                     ptrs.push(std::ptr::null());
                     let env: [*const libc::c_char; 1] = [std::ptr::null()];
+                    let out = libc::open(b"/tmp/devfsadm.log\0".as_ptr() as *const libc::c_char,
+                                         libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+                    if out >= 0 { libc::dup2(out, 1); libc::dup2(out, 2); }
                     libc::execve(prog.as_ptr(), ptrs.as_ptr(), env.as_ptr());
                     libc::_exit(127);
                 } else if pid > 0 {
                     let mut st: libc::c_int = 0;
                     libc::waitpid(pid, &mut st as *mut libc::c_int, 0);
-                    log(&format!("devfsadm {:?} exit={}", args, st));
+                    let o = std::fs::read_to_string("/tmp/devfsadm.log").unwrap_or_default();
+                    let tail: String = o.lines().rev().take(6).collect::<Vec<_>>().join(" | ");
+                    log(&format!("devfsadm {:?} exit={} out={}", args, st, tail));
                 }
             }
+        }
+        for d in ["/dev", "/dev/net", "/devices/pci@0,0"] {
+            let names: Vec<String> = std::fs::read_dir(d).map(|rd| rd.flatten().take(20)
+                .map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+            log(&format!("ls {} = {:?}", d, names));
         }
     }
 }
