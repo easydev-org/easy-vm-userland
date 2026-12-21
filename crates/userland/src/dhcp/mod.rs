@@ -149,7 +149,10 @@ pub fn detect_iface() -> Option<String> {
             let s = String::from_utf8_lossy(&out.stdout);
             if cmd.len() > 1 {
                 for tok in s.split_whitespace() {
-                    if tok != "lo0" && tok != "lo" { return Some(tok.to_string()) }
+                    let bad = tok == "lo0" || tok == "lo" || tok.starts_with("gif") || tok.starts_with("stf")
+                        || tok.starts_with("utun") || tok.starts_with("awdl") || tok.starts_with("llw")
+                        || tok.starts_with("bridge") || tok.starts_with("anpi") || tok.starts_with("p2p");
+                    if !bad { return Some(tok.to_string()) }
                 }
             } else {
                 let mut cur: Option<String> = None;
@@ -158,7 +161,13 @@ pub fn detect_iface() -> Option<String> {
                         cur = line.split(':').next().map(|x| x.trim().to_string());
                     }
                     if line.contains("ether ") {
-                        if let Some(c) = &cur { if c != "lo0" && c != "lo" { return Some(c.clone()) } }
+                        if let Some(c) = &cur {
+                            let is_loop_or_tunnel = c == "lo0" || c == "lo" || c.starts_with("gif")
+                                || c.starts_with("stf") || c.starts_with("utun") || c.starts_with("awdl")
+                                || c.starts_with("llw") || c.starts_with("bridge") || c.starts_with("anpi")
+                                || c.starts_with("ap") || c.starts_with("p2p");
+                            if !is_loop_or_tunnel { return Some(c.clone()) }
+                        }
                     }
                 }
             }
@@ -218,7 +227,9 @@ fn iface_from_getifaddrs() -> Option<String> {
             let ifa = &*p;
             if ifa.ifa_name.is_null() { p = ifa.ifa_next; continue }
             let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().to_string();
-            if name != "lo0" && name != "lo" {
+            if name != "lo0" && name != "lo" && !name.starts_with("gif") && !name.starts_with("stf")
+                && !name.starts_with("utun") && !name.starts_with("awdl") && !name.starts_with("llw")
+                && !name.starts_with("bridge") && !name.starts_with("anpi") && !name.starts_with("p2p") {
                 let flags = ifa.ifa_flags as u64;
                 let up = flags & (libc::IFF_UP as u64) != 0;
                 let loopback = flags & (libc::IFF_LOOPBACK as u64) != 0;
@@ -848,6 +859,7 @@ fn native_dhcp(iface: &str) -> io::Result<()> {
     {
         // Fallback: invoke the OS's native DHCP client if present.
         let cmds: Vec<Vec<&str>> = vec![
+            vec!["/usr/sbin/ipconfig", "set", iface, "DHCP"],
             vec!["udhcpc", "-i", iface, "-q", "-n", "-t", "5"],
             vec!["dhclient", iface],
             vec!["dhcpcd", "-q", "-t", "5", iface],
@@ -886,6 +898,8 @@ pub fn acquire(use_native_fallback: bool) -> Option<(String, Lease)> {
     let r: io::Result<Lease> = Err(io::Error::new(io::ErrorKind::Unsupported, "haiku DHCP: use native net_server/ifconfig"));
     #[cfg(target_os = "hurd")]
     let r: io::Result<Lease> = Err(io::Error::new(io::ErrorKind::Unsupported, "hurd DHCP: use pfinet/dhclient"));
+    #[cfg(target_os = "macos")]
+    let r: io::Result<Lease> = Err(io::Error::new(io::ErrorKind::Unsupported, "darwin DHCP: use ipconfig/configd"));
     match r {
         Ok(lease) => Some((iface, lease)),
         Err(e) => {
@@ -940,6 +954,15 @@ pub fn apply(iface: &str, lease: &Lease) -> io::Result<()> {
     {
         let _ = std::process::Command::new("/sbin/ifconfig")
             .args([iface, "inet", &lease.ip.to_string(), "netmask", &lease.mask.to_string()]).status();
+        if let Some(r) = lease.router {
+            let _ = std::process::Command::new("/sbin/route")
+                .args(["add", "default", &r.to_string()]).status();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/sbin/ifconfig")
+            .args([iface, "inet", &lease.ip.to_string(), "netmask", &lease.mask.to_string(), "up"]).status();
         if let Some(r) = lease.router {
             let _ = std::process::Command::new("/sbin/route")
                 .args(["add", "default", &r.to_string()]).status();

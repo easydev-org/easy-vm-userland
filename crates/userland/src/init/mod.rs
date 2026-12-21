@@ -289,6 +289,15 @@ fn pseudo_fs_bsd() {
     mkdir("/var/run");
 }
 
+/// Darwin (macOS / PureDarwin): the root is a writable ext4/hfs/apfs; launchd is PID 1. Our
+/// binary runs as a LaunchDaemon starter, so there is nothing to mount.
+#[cfg(target_os = "macos")]
+fn pseudo_fs_bsd() {
+    mkdir("/tmp");
+    mkdir("/var");
+    mkdir("/var/run");
+}
+
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
 fn pseudo_fs_bsd() {
     #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
@@ -722,6 +731,18 @@ pub fn run_pid1() -> i32 {
         let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
         ip = Some("10.0.2.15".into());
     }
+    #[cfg(target_os = "macos")]
+    if ip.is_none() {
+        // Darwin: PureDarwin's configd already DHCPs en0; if not, configure it statically with
+        // the native ifconfig/route tools (the slirp defaults).
+        let iface = crate::dhcp::detect_iface().unwrap_or_else(|| "en0".to_string());
+        let _ = std::process::Command::new("/sbin/ifconfig")
+            .args([&iface, "inet", "10.0.2.15", "netmask", "255.255.255.0", "up"]).status();
+        let _ = std::process::Command::new("/sbin/route")
+            .args(["add", "default", "10.0.2.2"]).status();
+        let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
+        ip = Some("10.0.2.15".into());
+    }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     if ip.is_none() {
         // On illumos/Solaris the kernel's devfs provides /dev/dld + /dev/net/<link>; the native
@@ -1016,6 +1037,31 @@ pub fn run_pid1() -> i32 {
 pub fn run_starter() -> i32 {
     let hn = std::fs::read_to_string("/etc/hostname").or_else(|_| std::fs::read_to_string("/etc/myname")).map(|s| s.trim().to_string()).unwrap_or_default();
     if !hn.is_empty() { let _ = crate::os::sethostname(&hn); }
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin (PureDarwin): configd owns DHCP on en0. Do not touch ipconfig (it fights
+        // configd); wait for an IPv4 address to appear and for the slirp gateway to answer,
+        // then start the agent and stay alive (we are a launchd daemon, not a PID 1).
+        let mut ip: Option<String> = None;
+        for _ in 0..150 {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/ipconfig").args(["getifaddr", "en0"]).output() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() && out.status.success() {
+                    ip = Some(s);
+                    if std::net::TcpStream::connect_timeout(&"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok() { break }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        log(&format!("darwin starter: network ip={:?}", ip));
+        start_agent();
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG); }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     let use_fallback = std::env::var("FILEOS_DHCP_NO_NATIVE").ok().as_deref() != Some("1");
     let ip = crate::dhcp::run(use_fallback);
     #[cfg(target_os = "redox")]
@@ -1058,6 +1104,7 @@ pub fn run_starter() -> i32 {
         }
     }
     0
+    }
 }
 
 /// Subcommands for tests: `userland dhcp [--no-native]`, `userland init`, `userland init --starter`.

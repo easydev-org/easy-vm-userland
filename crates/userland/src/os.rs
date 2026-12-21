@@ -1,12 +1,12 @@
 //! Per-OS syscall glue for the FileOS targets. Everything is `#[cfg(target_os)]`; the rest of
 //! the userland is one codebase compiled per target (linux-musl, netbsd, openbsd, freebsd,
-//! dragonfly, illumos, solaris, redox, haiku, hurd).
+//! dragonfly, illumos, solaris, redox, haiku, hurd, darwin/macos).
 
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
 
-pub const TARGETS: [&str; 10] = [
+pub const TARGETS: [&str; 11] = [
     "x86_64-unknown-linux-musl",
     "x86_64-unknown-netbsd",
     "x86_64-unknown-openbsd",
@@ -17,6 +17,7 @@ pub const TARGETS: [&str; 10] = [
     "x86_64-unknown-redox",
     "x86_64-unknown-haiku",
     "x86_64-unknown-hurd-gnu",
+    "x86_64-apple-darwin",
 ];
 
 #[cfg(all(target_os = "linux", target_env = "musl"))]
@@ -41,6 +42,8 @@ pub const OS_NAME: &str = "redox";
 pub const OS_NAME: &str = "haiku";
 #[cfg(target_os = "hurd")]
 pub const OS_NAME: &str = "hurd";
+#[cfg(target_os = "macos")]
+pub const OS_NAME: &str = "darwin";
 
 pub fn cstr(p: &str) -> io::Result<CString> {
     CString::new(p).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
@@ -83,7 +86,7 @@ pub fn sethostname(name: &str) -> io::Result<()> {
 
 /// Reboot/poweroff via the OS's reboot(2)/reboot(1). `mode`: 0=halt, 1=poweroff, 2=reboot.
 pub fn do_reboot(mode: u32) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris", target_os = "haiku", target_os = "hurd"))]
+    #[cfg(any(target_os = "linux", target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris", target_os = "haiku", target_os = "hurd", target_os = "macos"))]
     {
         // Sync first; then call reboot(2) through the C library.
         #[cfg(not(target_os = "redox"))]
@@ -100,6 +103,8 @@ pub fn do_reboot(mode: u32) -> io::Result<()> {
         let how: libc::c_int = match mode { 0 => 0, 2 => 1, _ => 2 };
         #[cfg(target_os = "hurd")]
         let how: libc::c_int = match mode { 0 => libc::RB_HALT, 2 => libc::RB_AUTOBOOT, _ => 0x4321fedc };
+        #[cfg(target_os = "macos")]
+        let how: libc::c_int = match mode { 0 => 0x8, 2 => 0x400, _ => 0x1000 };
         let r = unsafe { crate::sys::reboot(how) };
         if r != 0 {
             return Err(io::Error::last_os_error());

@@ -141,7 +141,7 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
 ///  - Haiku: the root is BFS/devfs already mounted by the kernel; no tmpfs mount syscall.
 ///  - Hurd: the root is a user-space ext2fs translator; translators are started by the Hurd
 ///    startup, not via mount(2). Return ENOSYS so callers fall through.
-#[cfg(any(target_os = "redox", target_os = "haiku", target_os = "hurd"))]
+#[cfg(any(target_os = "redox", target_os = "haiku", target_os = "hurd", target_os = "macos"))]
 pub unsafe fn mount(_src: &str, _tgt: &str, _fstype: &str) -> i32 {
     -1
 }
@@ -247,7 +247,7 @@ pub unsafe fn sync() {
     extern "C" { fn sync(); }
     sync();
 }
-#[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
+#[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "macos"))]
 pub unsafe fn reboot(how: libc::c_int) -> i32 {
     extern "C" { fn reboot(how: libc::c_int) -> libc::c_int; }
     reboot(how)
@@ -263,12 +263,16 @@ pub unsafe fn reboot(how: libc::c_int) -> i32 {
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 { libc::sethostname(name, len) }
 #[cfg(any(target_os = "haiku", target_os = "hurd"))]
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
-    libc::sethostname(name, len)
+    libc::sethostname(name, len as libc::c_int)
 }
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
     extern "C" { fn sethostname(name: *const libc::c_char, len: libc::c_int) -> libc::c_int; }
     sethostname(name, len as libc::c_int)
+}
+#[cfg(target_os = "macos")]
+pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
+    libc::sethostname(name, len as libc::c_int)
 }
 #[cfg(target_os = "redox")]
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
@@ -300,5 +304,10 @@ pub fn makedev(major: u32, minor: u32) -> u64 {
         // glibc/Haiku dev_t encoding: major in bits 8..19 | 32.., minor in 0..7 | 20..
         ((minor as u64) & 0xff) | (((major as u64) & 0xfff) << 8)
             | (((minor as u64) & !0xff) << 12) | (((major as u64) & !0xfff) << 32)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin: major in bits 24..31, minor in bits 0..23.
+        (((major as u64) & 0xff) << 24) | ((minor as u64) & 0xff_ffff)
     }
 }
