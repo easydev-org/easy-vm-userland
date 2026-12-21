@@ -640,6 +640,8 @@ fn start_agent() {
         "/usr/local/bin/easy-hypervisor-agent",
         "/opt/easyfsmod/bin/easy-hypervisor-agent",
         "/boot/system/bin/easy-hypervisor-agent",
+        "/tmp/easy-hypervisor-agent",
+        "/private/tmp/easy-hypervisor-agent",
     ];
     for c in candidates {
         if exists(c) {
@@ -1098,13 +1100,24 @@ pub fn run_starter() -> i32 {
         // configd); wait for an IPv4 address to appear and for the slirp gateway to answer,
         // then start the agent and stay alive (we are a launchd daemon, not a PID 1).
         let mut ip: Option<String> = None;
-        for _ in 0..150 {
+        let reachable = || std::net::TcpStream::connect_timeout(&"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok();
+        // configd normally DHCPs en0 (PureDarwin / installed macOS). In macOS Recovery (rc.cdrom.sh
+        // runs before configd), fall back to the static slirp address with ifconfig/route.
+        for i in 0..150 {
             if let Ok(out) = std::process::Command::new("/usr/sbin/ipconfig").args(["getifaddr", "en0"]).output() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !s.is_empty() && out.status.success() {
                     ip = Some(s);
-                    if std::net::TcpStream::connect_timeout(&"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok() { break }
+                    if reachable() { break }
                 }
+            }
+            if i == 20 && ip.is_none() {
+                let _ = std::process::Command::new("/sbin/ifconfig")
+                    .args(["en0", "inet", "10.0.2.15", "netmask", "255.255.255.0", "up"]).status();
+                let _ = std::process::Command::new("/sbin/route").args(["add", "default", "10.0.2.2"]).status();
+                let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
+                ip = Some("10.0.2.15".into());
+                if reachable() { break }
             }
             std::thread::sleep(Duration::from_millis(500));
         }
