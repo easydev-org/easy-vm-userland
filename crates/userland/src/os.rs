@@ -1,12 +1,12 @@
-//! Per-OS syscall glue for the 7 FileOS targets. Everything is `#[cfg(target_os)]`; the rest of
+//! Per-OS syscall glue for the FileOS targets. Everything is `#[cfg(target_os)]`; the rest of
 //! the userland is one codebase compiled per target (linux-musl, netbsd, openbsd, freebsd,
-//! dragonfly, illumos, solaris).
+//! dragonfly, illumos, solaris, redox, haiku, hurd).
 
 use std::ffi::CString;
 use std::io;
 use std::path::Path;
 
-pub const TARGETS: [&str; 7] = [
+pub const TARGETS: [&str; 10] = [
     "x86_64-unknown-linux-musl",
     "x86_64-unknown-netbsd",
     "x86_64-unknown-openbsd",
@@ -14,6 +14,9 @@ pub const TARGETS: [&str; 7] = [
     "x86_64-unknown-dragonfly",
     "x86_64-unknown-illumos",
     "x86_64-pc-solaris",
+    "x86_64-unknown-redox",
+    "x86_64-unknown-haiku",
+    "x86_64-unknown-hurd-gnu",
 ];
 
 #[cfg(all(target_os = "linux", target_env = "musl"))]
@@ -32,6 +35,12 @@ pub const OS_NAME: &str = "dragonfly";
 pub const OS_NAME: &str = "illumos";
 #[cfg(target_os = "solaris")]
 pub const OS_NAME: &str = "solaris";
+#[cfg(target_os = "redox")]
+pub const OS_NAME: &str = "redox";
+#[cfg(target_os = "haiku")]
+pub const OS_NAME: &str = "haiku";
+#[cfg(target_os = "hurd")]
+pub const OS_NAME: &str = "hurd";
 
 pub fn cstr(p: &str) -> io::Result<CString> {
     CString::new(p).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
@@ -74,20 +83,39 @@ pub fn sethostname(name: &str) -> io::Result<()> {
 
 /// Reboot/poweroff via the OS's reboot(2)/reboot(1). `mode`: 0=halt, 1=poweroff, 2=reboot.
 pub fn do_reboot(mode: u32) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
+    #[cfg(any(target_os = "linux", target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris", target_os = "haiku", target_os = "hurd"))]
     {
         // Sync first; then call reboot(2) through the C library.
+        #[cfg(not(target_os = "redox"))]
         unsafe { libc::sync() };
+        #[cfg(target_os = "redox")]
+        unsafe { crate::sys::sync() };
         #[cfg(target_os = "linux")]
         let how: libc::c_int = match mode { 0 => libc::RB_HALT_SYSTEM, 2 => libc::RB_AUTOBOOT, _ => libc::RB_POWER_OFF };
         #[cfg(any(target_os = "illumos", target_os = "solaris"))]
         let how: libc::c_int = match mode { 0 => 0, 2 => 0x20, _ => 0x0f };
         #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
         let how: libc::c_int = match mode { 0 => 0, 2 => 0x00000004, _ => 0x00000010 };
+        #[cfg(target_os = "haiku")]
+        let how: libc::c_int = match mode { 0 => 0, 2 => 1, _ => 2 };
+        #[cfg(target_os = "hurd")]
+        let how: libc::c_int = match mode { 0 => libc::RB_HALT, 2 => libc::RB_AUTOBOOT, _ => 0x4321fedc };
         let r = unsafe { crate::sys::reboot(how) };
         if r != 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(())
+    }
+    #[cfg(target_os = "redox")]
+    {
+        // Redox has no reboot(2) syscall; the kernel is shut down/rebooted by writing the
+        // /scheme/system syscall interface (shutdown=poweroff/reboot/halt).
+        unsafe { crate::sys::sync() };
+        let target = match mode { 0 => "halt", 2 => "reboot", _ => "poweroff" };
+        if let Ok(c) = cstr("/scheme/system") {
+            let _ = c;
+        }
+        let _ = std::fs::write("/scheme/system/shutdown", target);
         Ok(())
     }
 }
@@ -98,7 +126,10 @@ pub fn is_root() -> bool {
 }
 
 pub fn sync_all() {
+    #[cfg(not(target_os = "redox"))]
     unsafe { libc::sync() };
+    #[cfg(target_os = "redox")]
+    unsafe { crate::sys::sync() };
 }
 
 pub fn pid() -> i32 {

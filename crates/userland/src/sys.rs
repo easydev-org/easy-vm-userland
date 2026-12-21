@@ -136,6 +136,16 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
     }
 }
 
+/// Redox/Haiku/Hurd have no POSIX mount(2) usable from a scratch root:
+///  - Redox: filesystems are user-space schemes; the boot RedoxFS root is writable as-is.
+///  - Haiku: the root is BFS/devfs already mounted by the kernel; no tmpfs mount syscall.
+///  - Hurd: the root is a user-space ext2fs translator; translators are started by the Hurd
+///    startup, not via mount(2). Return ENOSYS so callers fall through.
+#[cfg(any(target_os = "redox", target_os = "haiku", target_os = "hurd"))]
+pub unsafe fn mount(_src: &str, _tgt: &str, _fstype: &str) -> i32 {
+    -1
+}
+
 #[cfg(any(target_os = "linux", target_os = "illumos", target_os = "solaris"))]
 pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
     let c_s = std::ffi::CString::new(src).unwrap_or_default();
@@ -216,6 +226,27 @@ pub unsafe fn sockconfig_add_inet() {
 
 #[cfg(target_os = "linux")]
 pub unsafe fn reboot(how: libc::c_int) -> i32 { libc::reboot(how) }
+#[cfg(target_os = "redox")]
+pub unsafe fn reboot(_how: libc::c_int) -> i32 {
+    // Redox does not expose reboot(2); returning success lets os::do_reboot write the scheme.
+    0
+}
+#[cfg(target_os = "haiku")]
+pub unsafe fn reboot(how: libc::c_int) -> i32 {
+    extern "C" { fn reboot(how: libc::c_int) -> libc::c_int; }
+    reboot(how)
+}
+#[cfg(target_os = "hurd")]
+pub unsafe fn reboot(how: libc::c_int) -> i32 {
+    extern "C" { fn reboot(how_to: libc::c_int) -> libc::c_int; }
+    reboot(how)
+}
+#[cfg(target_os = "redox")]
+pub unsafe fn sync() {
+    // relibc's sync(3) wrapper; declare directly since libc crate does not export it.
+    extern "C" { fn sync(); }
+    sync();
+}
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly"))]
 pub unsafe fn reboot(how: libc::c_int) -> i32 {
     extern "C" { fn reboot(how: libc::c_int) -> libc::c_int; }
@@ -230,10 +261,20 @@ pub unsafe fn reboot(how: libc::c_int) -> i32 {
 
 #[cfg(target_os = "linux")]
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 { libc::sethostname(name, len) }
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "haiku", target_os = "hurd"))]
+pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
+    libc::sethostname(name, len)
+}
+#[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
     extern "C" { fn sethostname(name: *const libc::c_char, len: libc::c_int) -> libc::c_int; }
     sethostname(name, len as libc::c_int)
+}
+#[cfg(target_os = "redox")]
+pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
+    // Redox hostname lives in /etc/hostname + the syscall scheme; write the file.
+    let s = std::slice::from_raw_parts(name as *const u8, len);
+    match std::fs::write("/etc/hostname", s) { Ok(()) => 0, Err(_) => -1 }
 }
 
 pub fn makedev(major: u32, minor: u32) -> u64 {
@@ -251,5 +292,13 @@ pub fn makedev(major: u32, minor: u32) -> u64 {
         m |= (minor as u64 & !0xff) << 12;
         m |= (major as u64 & !0xfff) << 32;
         m
+    }
+    #[cfg(target_os = "redox")]
+    { libc::makedev(major as libc::c_uint, minor as libc::c_uint) as u64 }
+    #[cfg(any(target_os = "haiku", target_os = "hurd"))]
+    {
+        // glibc/Haiku dev_t encoding: major in bits 8..19 | 32.., minor in 0..7 | 20..
+        ((minor as u64) & 0xff) | (((major as u64) & 0xfff) << 8)
+            | (((minor as u64) & !0xff) << 12) | (((major as u64) & !0xfff) << 32)
     }
 }

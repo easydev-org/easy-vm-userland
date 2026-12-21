@@ -180,16 +180,34 @@ pub fn detect_iface() -> Option<String> {
         }
     }
     // libc getifaddrs (works regardless of whether `ifconfig`/`dladm` exists on a scratch root)
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "redox")))]
     {
         if let Some(name) = iface_from_getifaddrs() { return Some(name) }
+    }
+    #[cfg(target_os = "redox")]
+    {
+        // Redox: relibc has no getifaddrs; list /scheme/net (or /dev/net) and pick the first
+        // non-loopback interface. QEMU e1000d exposes "eth0" or "e1000d_0".
+        for dir in ["/scheme/net", "/dev/net", "/sys/class/net"] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if n.is_empty() || n == "lo" || n.starts_with("lo0") || n == "scheme" { continue }
+                    if n == "ip" || n == "ip_router" || n == "ip_subnet" || n == "dns" { continue }
+                    return Some(n);
+                }
+            }
+        }
+        // Redox's net config (/etc/net/ip) names the address; the scheme netstack is the
+        // interface itself. Use "eth0" once the netstack config exists.
+        if std::path::Path::new("/etc/net/ip").exists() { return Some("eth0".to_string()) }
     }
     None
 }
 
-/// First non-loopback UP interface via getifaddrs(3). Used on BSD/illumos/Solaris scratch roots
-/// where no `ifconfig`/`dladm` binary exists.
-#[cfg(not(target_os = "linux"))]
+/// First non-loopback UP interface via getifaddrs(3). Used on BSD/illumos/Solaris/Haiku/Hurd
+/// scratch roots where no `ifconfig`/`dladm` binary exists.
+#[cfg(not(any(target_os = "linux", target_os = "redox")))]
 fn iface_from_getifaddrs() -> Option<String> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 { return None }
@@ -207,7 +225,10 @@ fn iface_from_getifaddrs() -> Option<String> {
                 let mut has_addr = false;
                 if !ifa.ifa_addr.is_null() {
                     let fam = (*(ifa.ifa_addr as *const libc::sockaddr)).sa_family as i32;
-                    has_addr = fam == libc::AF_INET || fam == libc::AF_LINK;
+                    #[cfg(target_os = "hurd")]
+                    { has_addr = fam == libc::AF_INET; }
+                    #[cfg(not(target_os = "hurd"))]
+                    { has_addr = fam == libc::AF_INET || fam == libc::AF_LINK; }
                 }
                 if !loopback && has_addr {
                     // prefer an interface that is already UP, but accept a down one too: our
@@ -588,6 +609,26 @@ fn solaris_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "DLPI DHCP: use native dhcpagent fallback"))
 }
 
+/// Redox: the netstack (smolnetd) reads /etc/net/{ip,ip_router,ip_subnet,dns}; DHCP is done by
+/// redox's own dhcpd over /scheme/net. Our self-written DHCP over raw sockets is not available
+/// through relibc, so we use the /etc/net static config (set by the builder to the slirp
+/// defaults) and let the agent dial 10.0.2.2 directly.
+#[cfg(target_os = "redox")]
+fn redox_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
+    let _ = (iface, mac);
+    let ip = std::fs::read_to_string("/etc/net/ip").ok()
+        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+        .unwrap_or(Ipv4Addr::new(10, 0, 2, 15));
+    let router = std::fs::read_to_string("/etc/net/ip_router").ok()
+        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok());
+    let mask = std::fs::read_to_string("/etc/net/ip_subnet").ok()
+        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
+        .unwrap_or(Ipv4Addr::new(255, 255, 255, 0));
+    let dns = std::fs::read_to_string("/etc/net/dns").ok()
+        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok()).into_iter().collect();
+    Ok(Lease { ip, mask, router, dns, server: router.unwrap_or(Ipv4Addr::new(10, 0, 2, 2)), lease_secs: 86400 })
+}
+
 pub fn native_setup(iface: &str) -> io::Result<()> { native_dhcp(iface) }
 
 fn native_dhcp(iface: &str) -> io::Result<()> {
@@ -610,7 +651,39 @@ fn native_dhcp(iface: &str) -> io::Result<()> {
         }
         return Ok(());
     }
-    #[cfg(not(any(target_os = "illumos", target_os = "solaris")))]
+    #[cfg(target_os = "redox")]
+    {
+        let _ = iface;
+        return Ok(()); // /etc/net is already configured by the builder
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        // Haiku: ifconfig is in /boot/system/bin (usually on PATH); fall back to the slirp
+        // static address if DHCP fails. Haiku's net_server reads /boot/system/settings/network.
+        for c in [vec!["/boot/system/bin/ifconfig", iface, "up"],
+                  vec!["ifconfig", iface, "up"]] {
+            if let Ok(out) = std::process::Command::new(c[0]).args(&c[1..]).status() {
+                if out.success() { break }
+            }
+        }
+        let _ = std::process::Command::new("/boot/system/bin/ifconfig")
+            .args([iface, "inet", "10.0.2.15", "netmask", "255.255.255.0"]).status();
+        let _ = std::process::Command::new("/boot/system/bin/route")
+            .args(["add", "default", "10.0.2.2"]).status();
+        return Ok(());
+    }
+    #[cfg(target_os = "hurd")]
+    {
+        // Hurd: pfinet/lwip translator owns the interface; its address is configured by
+        // settrans (done by the Hurd startup). Fall back to the slirp static address.
+        let _ = iface;
+        let _ = std::process::Command::new("/sbin/ifconfig")
+            .args(["eth0", "10.0.2.15", "netmask", "255.255.255.0"]).status();
+        let _ = std::process::Command::new("/sbin/route")
+            .args(["add", "default", "10.0.2.2"]).status();
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "illumos", target_os = "solaris", target_os = "redox", target_os = "haiku", target_os = "hurd")))]
     {
         // Fallback: invoke the OS's native DHCP client if present.
         let cmds: Vec<Vec<&str>> = vec![
@@ -638,6 +711,12 @@ pub fn acquire(use_native_fallback: bool) -> Option<(String, Lease)> {
     let r = bsd_exchange(&iface, &mac);
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     let r = solaris_exchange(&iface, &mac);
+    #[cfg(target_os = "redox")]
+    let r: io::Result<Lease> = redox_exchange(&iface, &mac);
+    #[cfg(target_os = "haiku")]
+    let r: io::Result<Lease> = Err(io::Error::new(io::ErrorKind::Unsupported, "haiku DHCP: use native net_server/ifconfig"));
+    #[cfg(target_os = "hurd")]
+    let r: io::Result<Lease> = Err(io::Error::new(io::ErrorKind::Unsupported, "hurd DHCP: use pfinet/dhclient"));
     match r {
         Ok(lease) => Some((iface, lease)),
         Err(e) => {
@@ -672,6 +751,29 @@ pub fn apply(iface: &str, lease: &Lease) -> io::Result<()> {
         let _ = std::process::Command::new("/sbin/ipadm").args(["create-addr", "-T", "static", "-a", &format!("{}/{}", lease.ip, prefix(lease.mask)), &format!("{}/v4", iface)]).status();
         if let Some(r) = lease.router {
             let _ = std::process::Command::new("/sbin/route").args(["add", "default", &r.to_string()]).status();
+        }
+    }
+    #[cfg(target_os = "redox")]
+    {
+        // /etc/net already holds ip/ip_router/ip_subnet; nothing to plumb at runtime.
+        let _ = iface;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        let _ = std::process::Command::new("/boot/system/bin/ifconfig")
+            .args([iface, "inet", &lease.ip.to_string(), "netmask", &lease.mask.to_string()]).status();
+        if let Some(r) = lease.router {
+            let _ = std::process::Command::new("/boot/system/bin/route")
+                .args(["add", "default", &r.to_string()]).status();
+        }
+    }
+    #[cfg(target_os = "hurd")]
+    {
+        let _ = std::process::Command::new("/sbin/ifconfig")
+            .args([iface, "inet", &lease.ip.to_string(), "netmask", &lease.mask.to_string()]).status();
+        if let Some(r) = lease.router {
+            let _ = std::process::Command::new("/sbin/route")
+                .args(["add", "default", &r.to_string()]).status();
         }
     }
     if let Some(first) = lease.dns.first() {

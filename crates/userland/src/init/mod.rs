@@ -268,6 +268,24 @@ fn pseudo_fs_linux() {
 
 /// Non-Linux PID-1 startup: mount the pseudo filesystems and, when the ISO9660 root is
 /// read-only, overlay the writable paths (/tmp, /var, /root, /etc) with tmpfs.
+/// Redox/Haiku: the root filesystem is already writable (RedoxFS/BFS) and devfs/scheme
+/// directories are provided by the kernel/userland; nothing to mount.
+#[cfg(any(target_os = "redox", target_os = "haiku"))]
+fn pseudo_fs_bsd() {
+    mkdir("/tmp");
+    mkdir("/var");
+    mkdir("/var/run");
+}
+
+/// Hurd: the root is a user-space ext2fs translator; /dev, /proc, /servers are provided by
+/// the Hurd startup (or already present on the Debian root). Do not call mount(2).
+#[cfg(target_os = "hurd")]
+fn pseudo_fs_bsd() {
+    mkdir("/tmp");
+    mkdir("/var");
+    mkdir("/var/run");
+}
+
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
 fn pseudo_fs_bsd() {
     #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
@@ -561,7 +579,9 @@ fn start_agent() {
             cmd.args(["-connect", &connect]);
             // a scratch root's /dev may briefly lack null (tmpfs just mounted): only redirect to
             // /dev/null when it exists, else inherit (console).
-            if exists("/dev/null") {
+            // Redox has no /dev/null before the null scheme is mounted; and keeping the agent's
+            // stderr on the console makes connection retries visible in bring-up logs.
+            if exists("/dev/null") && !cfg!(target_os = "redox") {
                 cmd.stdin(std::process::Stdio::null());
                 cmd.stdout(std::process::Stdio::null());
                 cmd.stderr(std::process::Stdio::null());
@@ -664,6 +684,46 @@ pub fn run_pid1() -> i32 {
         } else {
             log("no network interface found");
         }
+    }
+    #[cfg(target_os = "redox")]
+    if ip.is_none() {
+        // Redox netstack uses /etc/net (static slirp defaults written by the builder); dhcpd
+        // updates /scheme/netcfg/ifaces/<if>/addr/list once it has a lease. Wait for that
+        // (max 30s) before starting the agent, else the first connect races the DHCP exchange.
+        let mut addr = None;
+        for _ in 0..300 {
+            if let Ok(rd) = std::fs::read_dir("/scheme/netcfg/ifaces") {
+                for e in rd.flatten() {
+                    let p = e.path().join("addr/list");
+                    if let Ok(t) = std::fs::read_to_string(&p) {
+                        let first = t.lines().next().unwrap_or("").split('/').next().unwrap_or("").trim().to_string();
+                        if !first.is_empty() && first != "0.0.0.0" {
+                            addr = Some(first);
+                            break;
+                        }
+                    }
+                }
+            }
+            if addr.is_some() { break }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if addr.is_none() {
+            let ipf = std::fs::read_to_string("/etc/net/ip").ok().map(|s| s.trim().to_string());
+            addr = ipf;
+        }
+        ip = addr;
+    }
+    #[cfg(any(target_os = "haiku", target_os = "hurd"))]
+    if ip.is_none() {
+        // Static slirp default; the agent dials 10.0.2.2:47590.
+        let iface = crate::dhcp::detect_iface().unwrap_or_else(|| {
+            if cfg!(target_os = "haiku") { "eth0".to_string() } else { "eth0".to_string() }
+        });
+        if let Err(e) = crate::dhcp::native_setup(&iface) {
+            log(&format!("native network setup on {} failed: {}", iface, e));
+        }
+        let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
+        ip = Some("10.0.2.15".into());
     }
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     if ip.is_none() {
