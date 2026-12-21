@@ -218,3 +218,37 @@ jobs:
         with:
           name: userland-redox-amd64
           path: userland-redox-amd64
+
+  hurd:
+    name: GNU/Hurd (cross from ubuntu, nightly -Zbuild-std + Hurd glibc sysroot)
+    runs-on: ubuntu-26.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Fetch Hurd glibc sysroot from the support bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p work/support work/hsys
+          gh release download scratch-support-v1 -R easydev-org/easy-vm-filemod -D work/support --clobber -p 'hurd-sysroot.tar.zst'
+          zstd -dc work/support/hurd-sysroot.tar.zst | tar xf - -C work/hsys
+          rm -f work/support/hurd-sysroot.tar.zst
+          ls -la work/hsys
+      - name: Build (x86_64-unknown-hurd-gnu)
+        run: |
+          set -eu
+          H="$PWD/work/hsys"
+          RUSTFLAGS="-C linker=rust-lld -C link-arg=-dynamic-linker=/lib/ld-x86-64.so.1 \
+            -C link-arg=$H/crt1.o -C link-arg=$H/crti.o -C link-arg=$H/crtn.o \
+            -C link-arg=-L$H" cargo +nightly build --release --target x86_64-unknown-hurd-gnu \
+            -Zbuild-std=std,panic_abort
+          cp target/x86_64-unknown-hurd-gnu/release/fileos-userland userland-hurd-amd64
+          file userland-hurd-amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-hurd-amd64
+          path: userland-hurd-amd64
