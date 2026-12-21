@@ -141,7 +141,7 @@ pub unsafe fn mount(src: &str, tgt: &str, fstype: &str) -> i32 {
 ///  - Haiku: the root is BFS/devfs already mounted by the kernel; no tmpfs mount syscall.
 ///  - Hurd: the root is a user-space ext2fs translator; translators are started by the Hurd
 ///    startup, not via mount(2). Return ENOSYS so callers fall through.
-#[cfg(any(target_os = "redox", target_os = "haiku", target_os = "hurd", target_os = "macos"))]
+#[cfg(any(target_os = "redox", target_os = "haiku", target_os = "hurd", target_os = "macos", target_os = "windows"))]
 pub unsafe fn mount(_src: &str, _tgt: &str, _fstype: &str) -> i32 {
     -1
 }
@@ -274,6 +274,8 @@ pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
     libc::sethostname(name, len as libc::c_int)
 }
+#[cfg(target_os = "windows")]
+pub unsafe fn sethostname(_name: *const libc::c_char, _len: usize) -> i32 { 0 }
 #[cfg(target_os = "redox")]
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
     // Redox hostname lives in /etc/hostname + the syscall scheme; write the file.
@@ -305,6 +307,8 @@ pub fn makedev(major: u32, minor: u32) -> u64 {
         ((minor as u64) & 0xff) | (((major as u64) & 0xfff) << 8)
             | (((minor as u64) & !0xff) << 12) | (((major as u64) & !0xfff) << 32)
     }
+    #[cfg(target_os = "windows")]
+    { ((minor as u64) << 8) | (major as u64) & 0xff }
     #[cfg(target_os = "macos")]
     {
         // Darwin: major in bits 24..31, minor in bits 0..23.

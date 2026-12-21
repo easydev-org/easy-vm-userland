@@ -26,9 +26,14 @@ pub fn open_console(flags: libc::c_int) -> libc::c_int {
         }
         return -1;
     }
-    #[cfg(not(any(target_os = "illumos", target_os = "solaris")))]
+    #[cfg(all(not(any(target_os = "illumos", target_os = "solaris")), not(target_os = "windows")))]
     {
         unsafe { libc::open(b"/dev/console\0".as_ptr() as *const libc::c_char, flags) }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = flags;
+        -1
     }
 }
 
@@ -40,6 +45,7 @@ pub fn log(msg: &str) {
     #[cfg(not(target_os = "haiku"))]
     let line = format!("fileos-init: {}\n", msg);
     let bytes = line.as_bytes();
+    #[cfg(not(target_os = "windows"))]
     unsafe {
         let fd = open_console(libc::O_WRONLY | libc::O_APPEND);
         if fd >= 0 {
@@ -48,9 +54,15 @@ pub fn log(msg: &str) {
         }
         libc::write(2, bytes.as_ptr() as *const libc::c_void, bytes.len());
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(bytes);
+    }
 }
 
 /// Give PID 1 a working stdio: open /dev/console and dup it onto fd 0/1/2 when missing.
+#[cfg(not(target_os = "windows"))]
 fn init_stdio() {
     unsafe {
         let fd = open_console(libc::O_RDWR);
@@ -65,6 +77,9 @@ fn init_stdio() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn init_stdio() {}
+
 fn exists(p: &str) -> bool { Path::new(p).exists() }
 
 fn mkdir(p: &str) {
@@ -73,6 +88,13 @@ fn mkdir(p: &str) {
 
 fn mount_try(src: &str, tgt: &str, fstype: &str) {
     mkdir(tgt);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (src, fstype);
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
     // avoid double-mount: check /proc/mounts if present
     if let Ok(m) = std::fs::read_to_string("/proc/mounts") {
         if m.lines().any(|l| l.split_whitespace().nth(1) == Some(tgt)) { return }
@@ -80,6 +102,7 @@ fn mount_try(src: &str, tgt: &str, fstype: &str) {
     let r = unsafe { crate::sys::mount(src, tgt, fstype) };
     if r != 0 {
         log(&format!("mount {} on {} type {} failed: {}", src, tgt, fstype, std::io::Error::last_os_error()));
+    }
     }
 }
 
@@ -123,6 +146,10 @@ fn openbsd_mount_mfs(tgt: &str) {
 fn make_dev_nodes() {
     // minimal static nodes needed before devtmpfs/devfs is available (Linux)
     mkdir("/dev");
+    #[cfg(target_os = "windows")]
+    { return; }
+    #[cfg(not(target_os = "windows"))]
+    {
     #[cfg(any(target_os = "illumos", target_os = "solaris"))]
     {
         let links: &[(&str, &str)] = &[
@@ -208,6 +235,7 @@ fn make_dev_nodes() {
             let kind = if is_blk { libc::S_IFBLK as u32 } else { libc::S_IFCHR as u32 };
             unsafe { libc::mknod(c.as_ptr(), (kind | *mode) as libc::mode_t, dev as libc::dev_t) };
         }
+    }
     }
     }
 }
@@ -296,6 +324,15 @@ fn pseudo_fs_bsd() {
     mkdir("/tmp");
     mkdir("/var");
     mkdir("/var/run");
+}
+
+/// Windows PE: the X: ramdisk root is writable; just create our dirs.
+#[cfg(target_os = "windows")]
+fn pseudo_fs_bsd() {
+    mkdir("C:\\FileOS");
+    mkdir("C:\\FileOS\\tmp");
+    mkdir("C:\\FileOS\\var");
+    mkdir("C:\\FileOS\\var\\run");
 }
 
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
@@ -561,6 +598,7 @@ fn illumos_dev_nodes() {
 
 /// fork()+execve() the agent directly (no std::process machinery). stdio: console if available.
 /// Used on BSD/Solaris PID-1 where std::process can fail or when stdio is not set up.
+#[cfg(unix)]
 unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
     let c_prog = std::ffi::CString::new(prog).unwrap();
     let mut cargs: Vec<std::ffi::CString> = args.iter().map(|a| std::ffi::CString::new(*a).unwrap()).collect();
@@ -577,6 +615,10 @@ unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
     }
     Ok(pid as u32)
 }
+#[cfg(not(unix))]
+unsafe fn raw_spawn(_prog: &str, _args: &[&str]) -> Result<u32, std::io::Error> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "raw_spawn not supported"))
+}
 
 fn start_agent() {
     // On writable roots (RedoxFS/BFS) the pid file from a previous boot persists; a stale pid
@@ -587,6 +629,13 @@ fn start_agent() {
     {
         let _ = std::fs::remove_file("/var/run/fileos-agent.pid");
     }
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        "C:\\FileOS\\easy-hypervisor-agent.exe",
+        "X:\\FileOS\\easy-hypervisor-agent.exe",
+        "C:\\easy-hypervisor-agent.exe",
+    ];
+    #[cfg(not(target_os = "windows"))]
     let candidates = [
         "/usr/local/bin/easy-hypervisor-agent",
         "/opt/easyfsmod/bin/easy-hypervisor-agent",
@@ -619,8 +668,11 @@ fn start_agent() {
             };
             match spawned {
                 Ok(pid) => {
-                    let _ = std::fs::create_dir_all("/var/run");
-                    let _ = std::fs::write("/var/run/fileos-agent.pid", pid.to_string());
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = std::fs::create_dir_all("/var/run");
+                        let _ = std::fs::write("/var/run/fileos-agent.pid", pid.to_string());
+                    }
                     log(&format!("agent started pid={} connect={}", pid, connect));
                     return;
                 }
@@ -1024,6 +1076,7 @@ pub fn run_pid1() -> i32 {
     start_shell_if_requested();
     start_agent();
     // reap children forever
+    #[cfg(unix)]
     loop {
         let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
         if pid < 0 {
@@ -1031,6 +1084,8 @@ pub fn run_pid1() -> i32 {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+    #[cfg(not(unix))]
+    loop { std::thread::sleep(Duration::from_secs(60)); }
 }
 
 /// Starter mode for BSD/illumos/Solaris (called from rc script; native init is PID 1).
@@ -1060,7 +1115,38 @@ pub fn run_starter() -> i32 {
             unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG); }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // Windows PE starter: configure the QEMU slirp NIC with netsh (static 10.0.2.15/24,
+        // gateway 10.0.2.2, DNS 10.0.2.3), start the agent and stay alive.
+        for args in [
+            &["interface", "set", "interface", "name=1", "source=dhcp"][..],
+        ] {
+            let _ = std::process::Command::new("netsh.exe").args(args).status();
+        }
+        // wait up to 30s for DHCP/driver binding
+        let mut ok = false;
+        for _ in 0..60 {
+            if std::net::TcpStream::connect_timeout(&"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok() { ok = true; break }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if !ok {
+            let _ = std::process::Command::new("netsh.exe").args([
+                "interface", "ipv4", "set", "address", "name=1", "source=static",
+                "addr=10.0.2.15", "mask=255.255.255.0", "gateway=10.0.2.2", "gwmetric=1"]).status();
+            let _ = std::process::Command::new("netsh.exe").args([
+                "interface", "ipv4", "set", "dnsservers", "name=1", "source=static",
+                "address=10.0.2.3", "register=primary"]).status();
+            for _ in 0..60 {
+                if std::net::TcpStream::connect_timeout(&"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok() { break }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        log("windows starter: network ready");
+        start_agent();
+        loop { std::thread::sleep(Duration::from_secs(60)); }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
     let use_fallback = std::env::var("FILEOS_DHCP_NO_NATIVE").ok().as_deref() != Some("1");
     let ip = crate::dhcp::run(use_fallback);

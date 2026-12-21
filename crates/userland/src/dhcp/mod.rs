@@ -189,7 +189,7 @@ pub fn detect_iface() -> Option<String> {
         }
     }
     // libc getifaddrs (works regardless of whether `ifconfig`/`dladm` exists on a scratch root)
-    #[cfg(not(any(target_os = "linux", target_os = "redox")))]
+    #[cfg(not(any(target_os = "linux", target_os = "redox", target_os = "windows")))]
     {
         if let Some(name) = iface_from_getifaddrs() { return Some(name) }
     }
@@ -216,7 +216,7 @@ pub fn detect_iface() -> Option<String> {
 
 /// First non-loopback UP interface via getifaddrs(3). Used on BSD/illumos/Solaris/Haiku/Hurd
 /// scratch roots where no `ifconfig`/`dladm` binary exists.
-#[cfg(not(any(target_os = "linux", target_os = "redox")))]
+#[cfg(not(any(target_os = "linux", target_os = "redox", target_os = "windows")))]
 fn iface_from_getifaddrs() -> Option<String> {
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut list) } != 0 { return None }
@@ -855,7 +855,18 @@ fn native_dhcp(iface: &str) -> io::Result<()> {
             .args(["add", "default", "10.0.2.2"]).status();
         return Ok(());
     }
-    #[cfg(not(any(target_os = "illumos", target_os = "solaris", target_os = "redox", target_os = "haiku", target_os = "hurd")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = iface;
+        let _ = std::process::Command::new("netsh.exe").args([
+            "interface", "ipv4", "set", "address", "name=1", "source=static",
+            "addr=10.0.2.15", "mask=255.255.255.0", "gateway=10.0.2.2", "gwmetric=1"]).status();
+        let _ = std::process::Command::new("netsh.exe").args([
+            "interface", "ipv4", "set", "dnsservers", "name=1", "source=static",
+            "address=10.0.2.3", "register=primary"]).status();
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "illumos", target_os = "solaris", target_os = "redox", target_os = "haiku", target_os = "hurd", target_os = "windows")))]
     {
         // Fallback: invoke the OS's native DHCP client if present.
         let cmds: Vec<Vec<&str>> = vec![
@@ -900,6 +911,8 @@ pub fn acquire(use_native_fallback: bool) -> Option<(String, Lease)> {
     let r: io::Result<Lease> = Err(io::Error::new(io::ErrorKind::Unsupported, "hurd DHCP: use pfinet/dhclient"));
     #[cfg(target_os = "macos")]
     let r: io::Result<Lease> = Err(io::Error::new(io::ErrorKind::Unsupported, "darwin DHCP: use ipconfig/configd"));
+    #[cfg(target_os = "windows")]
+    let r: io::Result<Lease> = Err(io::Error::new(io::ErrorKind::Unsupported, "windows DHCP: use netsh"));
     match r {
         Ok(lease) => Some((iface, lease)),
         Err(e) => {
@@ -967,6 +980,14 @@ pub fn apply(iface: &str, lease: &Lease) -> io::Result<()> {
             let _ = std::process::Command::new("/sbin/route")
                 .args(["add", "default", &r.to_string()]).status();
         }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = iface;
+        let _ = std::process::Command::new("netsh.exe").args([
+            "interface", "ipv4", "set", "address", "name=1", "source=static",
+            &format!("addr={}", lease.ip), &format!("mask={}", lease.mask),
+            &format!("gateway={}", lease.router.map(|r| r.to_string()).unwrap_or_else(|| "10.0.2.2".into())), "gwmetric=1"]).status();
     }
     if let Some(first) = lease.dns.first() {
         let _ = std::fs::write("/etc/resolv.conf", format!("nameserver {}\n", first));

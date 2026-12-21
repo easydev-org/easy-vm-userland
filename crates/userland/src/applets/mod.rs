@@ -3,9 +3,43 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+
+// Cross-platform metadata helpers (std has no portable mode/size/uid/gid).
+#[cfg(unix)]
+fn md_size(m: &fs::Metadata) -> u64 { m.size() }
+#[cfg(not(unix))]
+fn md_size(m: &fs::Metadata) -> u64 { m.len() }
+#[cfg(unix)]
+fn md_mode(m: &fs::Metadata) -> u32 { m.mode() }
+#[cfg(not(unix))]
+fn md_mode(m: &fs::Metadata) -> u32 { if m.is_dir() { 0o755 } else { 0o644 } }
+#[cfg(unix)]
+fn md_uid(_m: &fs::Metadata) -> u32 { _m.uid() }
+#[cfg(not(unix))]
+fn md_uid(_m: &fs::Metadata) -> u32 { 0 }
+#[cfg(unix)]
+fn md_gid(_m: &fs::Metadata) -> u32 { _m.gid() }
+#[cfg(not(unix))]
+fn md_gid(_m: &fs::Metadata) -> u32 { 0 }
+
+#[cfg(unix)]
+fn set_mode(p: &Path, mode: u32) -> io::Result<()> {
+    fs::set_permissions(p, fs::Permissions::from_mode(mode & 0o7777))
+}
+#[cfg(not(unix))]
+fn set_mode(_p: &Path, _mode: u32) -> io::Result<()> { Ok(()) }
+
+#[cfg(unix)]
+fn make_symlink(src: &str, dst: &str) -> io::Result<()> { std::os::unix::fs::symlink(src, dst) }
+#[cfg(not(unix))]
+fn make_symlink(_src: &str, _dst: &str) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "symlink not supported"))
+}
 
 pub fn list() -> &'static [&'static str] {
     &[
@@ -118,7 +152,7 @@ fn app_ls(args: &[String]) -> i32 {
                 if long {
                     let m = match fs::symlink_metadata(e.path()) { Ok(m) => m, Err(_) => continue };
                     let ft = if m.file_type().is_dir() { 'd' } else if m.file_type().is_symlink() { 'l' } else { '-' };
-                    println!("{} {:>8} {:>8} {:>8} {}", ft, m.mode() & 0o7777, m.uid(), m.size(), name);
+                    println!("{} {:>8} {:>8} {:>8} {}", ft, md_mode(&m) & 0o7777, md_uid(&m), md_size(&m), name);
                 } else {
                     println!("{}", name);
                 }
@@ -175,12 +209,12 @@ fn cp_one(src: &str, dst: &str, recurse: bool) -> io::Result<()> {
     if md.file_type().is_symlink() {
         let t = fs::read_link(src)?;
         let _ = fs::remove_file(dst);
-        std::os::unix::fs::symlink(t, dst)?;
+        make_symlink(&t.to_string_lossy(), dst)?;
         return Ok(());
     }
     let data = fs::read(src)?;
     fs::write(dst, &data)?;
-    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(md.mode() & 0o7777));
+    let _ = set_mode(Path::new(dst), md_mode(&md));
     Ok(())
 }
 
@@ -283,7 +317,7 @@ fn app_ln(args: &[String]) -> i32 {
         dst = Path::new(&dst).join(n).to_string_lossy().to_string();
     }
     if force { let _ = fs::remove_file(&dst); }
-    let r = if sym { std::os::unix::fs::symlink(src, &dst) } else { fs::hard_link(src, &dst) };
+    let r = if sym { make_symlink(src, &dst) } else { fs::hard_link(src, &dst) };
     if let Err(e) = r { eprintln!("ln: {} -> {}: {}", src, dst, e); return 1 }
     0
 }
@@ -301,7 +335,7 @@ fn app_chmod(args: &[String]) -> i32 {
             for e in fs::read_dir(p)? { set(&e?.path(), mode, true)?; }
         }
         if !md.file_type().is_symlink() {
-            fs::set_permissions(p, fs::Permissions::from_mode(mode))?;
+            set_mode(p, mode)?;
         }
         Ok(())
     }
@@ -312,6 +346,14 @@ fn app_chmod(args: &[String]) -> i32 {
     rc
 }
 
+#[cfg(not(unix))]
+fn app_chown(args: &[String], _group_only: bool) -> i32 {
+    // Windows has no POSIX ownership; accept and succeed (no-op) so scripts keep working.
+    if args.len() < 2 { return err("chown: missing operand", 1); }
+    0
+}
+
+#[cfg(unix)]
 fn app_chown(args: &[String], group_only: bool) -> i32 {
     if args.len() < 2 { return err("chown: missing operand", 1); }
     let spec = &args[0];
@@ -375,17 +417,24 @@ fn parse_size(s: &str) -> Option<usize> {
 
 fn app_df(_args: &[String]) -> i32 {
     println!("Filesystem 1K-blocks Used Available Use% Mounted on");
-    // statvfs(2) on "/"
-    let c = match crate::os::cstr("/") { Ok(c) => c, Err(_) => return 1 };
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    let r = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
-    if r == 0 {
-        let bs = st.f_frsize as u64;
-        let total = st.f_blocks as u64 * bs / 1024;
-        let avail = st.f_bavail as u64 * bs / 1024;
-        let used = total.saturating_sub(avail);
-        let pct = if total > 0 { used * 100 / total } else { 0 };
-        println!("root {} {} {} {}% /", total, used, avail, pct);
+    #[cfg(unix)]
+    {
+        // statvfs(2) on "/"
+        let c = match crate::os::cstr("/") { Ok(c) => c, Err(_) => return 1 };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+        if r == 0 {
+            let bs = st.f_frsize as u64;
+            let total = st.f_blocks as u64 * bs / 1024;
+            let avail = st.f_bavail as u64 * bs / 1024;
+            let used = total.saturating_sub(avail);
+            let pct = if total > 0 { used * 100 / total } else { 0 };
+            println!("root {} {} {} {}% /", total, used, avail, pct);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        println!("root 0 0 0 0% /");
     }
     0
 }
@@ -400,13 +449,13 @@ fn du_walk(p: &Path, total: &mut u64, maxdepth: i32, depth: i32) {
                     if let Ok(m) = fs::symlink_metadata(&ep) {
                         if m.is_dir() {
                             if maxdepth < 0 || depth < maxdepth { du_walk(&ep, total, maxdepth, depth + 1); }
-                        } else { sz += m.size(); }
+                        } else { sz += md_size(&m); }
                     }
                 }
                 *total += sz;
                 if maxdepth < 0 || depth <= maxdepth { println!("{}\t{}", sz / 1024, p.display()); }
             }
-        } else { *total += md.size(); }
+        } else { *total += md_size(&md); }
     }
 }
 
@@ -454,14 +503,14 @@ fn app_stat(args: &[String]) -> i32 {
         match m {
             Ok(md) => {
                 if let Some(f) = &fmt {
-                    let s = f.replace("%s", &md.size().to_string())
-                        .replace("%a", &format!("{:o}", md.mode() & 0o7777))
-                        .replace("%u", &md.uid().to_string())
-                        .replace("%g", &md.gid().to_string())
+                    let s = f.replace("%s", &md_size(&md).to_string())
+                        .replace("%a", &format!("{:o}", md_mode(&md) & 0o7777))
+                        .replace("%u", &md_uid(&md).to_string())
+                        .replace("%g", &md_gid(&md).to_string())
                         .replace("%n", &p);
                     println!("{}", s);
                 } else {
-                    println!("  File: {}\n  Size: {}\n  Mode: {:o}\n  Uid: {} Gid: {}", p, md.size(), md.mode(), md.uid(), md.gid());
+                    println!("  File: {}\n  Size: {}\n  Mode: {:o}\n  Uid: {} Gid: {}", p, md_size(&md), md_mode(&md), md_uid(&md), md_gid(&md));
                 }
             }
             Err(e) => { eprintln!("stat: {}: {}", p, e); return 1 }
@@ -545,7 +594,7 @@ fn eval_test(a: &[&str]) -> bool {
             "-f" => Path::new(a[1]).is_file(),
             "-d" => Path::new(a[1]).is_dir(),
             "-e" => Path::new(a[1]).exists(),
-            "-s" => fs::metadata(a[1]).map(|m| m.size() > 0).unwrap_or(false),
+            "-s" => fs::metadata(a[1]).map(|m| md_size(&m) > 0).unwrap_or(false),
             "-r" | "-w" | "-x" => Path::new(a[1]).exists(),
             "-n" => !a[1].is_empty(),
             "-z" => a[1].is_empty(),
@@ -576,14 +625,20 @@ fn app_uname(args: &[String]) -> i32 {
     let mut all = args.is_empty();
     let mut fields = Vec::new();
     for a in args { if a == "-a" { all = true } else { for c in a.trim_start_matches('-').chars() { fields.push(c) } } }
-    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
-    unsafe { libc::uname(&mut uts) };
-    let s = |x: &[libc::c_char]| -> String {
-        let bytes: Vec<u8> = x.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
-        String::from_utf8_lossy(&bytes).to_string()
+    #[cfg(unix)]
+    let (sysname, node, rel, ver, mach) = {
+        let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+        unsafe { libc::uname(&mut uts) };
+        let s = |x: &[libc::c_char]| -> String {
+            let bytes: Vec<u8> = x.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+            String::from_utf8_lossy(&bytes).to_string()
+        };
+        (s(&uts.sysname), s(&uts.nodename), s(&uts.release), s(&uts.version), s(&uts.machine))
     };
-    let sysname = s(&uts.sysname); let node = s(&uts.nodename); let rel = s(&uts.release);
-    let ver = s(&uts.version); let mach = s(&uts.machine);
+    #[cfg(not(unix))]
+    let (sysname, node, rel, ver, mach) = (
+        "Windows".to_string(), crate::os::hostname(), "10.0".to_string(),
+        "FileOS Windows PE".to_string(), "x86_64".to_string());
     if all || fields.contains(&'s') { print!("{} ", sysname) }
     if all || fields.contains(&'n') { print!("{} ", node) }
     if all || fields.contains(&'r') { print!("{} ", rel) }
@@ -599,18 +654,24 @@ fn app_hostname(args: &[String]) -> i32 {
     0
 }
 
+#[cfg(unix)]
 fn app_id(_args: &[String]) -> i32 {
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
     println!("uid={} gid={}", uid, gid);
     0
 }
+#[cfg(not(unix))]
+fn app_id(_args: &[String]) -> i32 { println!("uid=0 gid=0"); 0 }
 
+#[cfg(unix)]
 fn app_whoami(_args: &[String]) -> i32 {
     let uid = unsafe { libc::getuid() };
     println!("{}", if uid == 0 { "root" } else { "user" });
     0
 }
+#[cfg(not(unix))]
+fn app_whoami(_args: &[String]) -> i32 { println!("root"); 0 }
 
 fn app_sleep(args: &[String]) -> i32 {
     let secs: f64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(0.0);
@@ -873,18 +934,18 @@ fn tar_walk(base: &Path, dir: &Path, out: &mut Vec<u8>) -> io::Result<()> {
         let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().to_string();
         let md = fs::symlink_metadata(&p)?;
         if md.is_dir() {
-            out.extend_from_slice(&tar_header(&(rel.clone() + "/"), 0, md.mode(), b'5'));
+            out.extend_from_slice(&tar_header(&(rel.clone() + "/"), 0, md_mode(&md), b'5'));
             tar_walk(base, &p, out)?;
         } else if md.file_type().is_symlink() {
             let t = fs::read_link(&p)?;
-            let mut h = tar_header(&rel, 0, md.mode(), b'2');
+            let mut h = tar_header(&rel, 0, md_mode(&md), b'2');
             let ts = t.to_string_lossy();
             let tb = ts.as_bytes();
             h[157..157 + tb.len().min(100)].copy_from_slice(&tb[..tb.len().min(100)]);
             out.extend_from_slice(&h);
         } else {
             let data = fs::read(&p)?;
-            out.extend_from_slice(&tar_header(&rel, data.len() as u64, md.mode(), b'0'));
+            out.extend_from_slice(&tar_header(&rel, data.len() as u64, md_mode(&md), b'0'));
             out.extend_from_slice(&data);
             let pad = (512 - (data.len() % 512)) % 512;
             out.extend(std::iter::repeat(0u8).take(pad));
@@ -944,11 +1005,11 @@ fn app_tar(args: &[String]) -> i32 {
             let rel = m.trim_start_matches("./").to_string();
             if let Ok(md) = fs::symlink_metadata(&p) {
                 if md.is_dir() {
-                    out.extend_from_slice(&tar_header(&(rel.clone() + "/"), 0, md.mode(), b'5'));
+                    out.extend_from_slice(&tar_header(&(rel.clone() + "/"), 0, md_mode(&md), b'5'));
                     let _ = tar_walk(base, &p, &mut out);
                 } else if md.is_file() {
                     if let Ok(data) = fs::read(&p) {
-                        out.extend_from_slice(&tar_header(&rel, data.len() as u64, md.mode(), b'0'));
+                        out.extend_from_slice(&tar_header(&rel, data.len() as u64, md_mode(&md), b'0'));
                         out.extend_from_slice(&data);
                         let pad = (512 - (data.len() % 512)) % 512;
                         out.extend(std::iter::repeat(0u8).take(pad));
@@ -985,11 +1046,11 @@ fn app_tar(args: &[String]) -> i32 {
                 let tlen = h[157..257].iter().position(|&b| b == 0).unwrap_or(100);
                 let t = String::from_utf8_lossy(&h[157..157 + tlen]).to_string();
                 let _ = fs::remove_file(&dest);
-                let _ = std::os::unix::fs::symlink(t, &dest);
+                let _ = make_symlink(&t, &dest.to_string_lossy());
             } else if typ == b'0' || typ == 0 {
                 if let Some(par) = dest.parent() { let _ = fs::create_dir_all(par); }
                 if let Err(e) = fs::write(&dest, body) { eprintln!("tar: {}: {}", dest.display(), e); return 1 }
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode & 0o7777));
+                let _ = set_mode(&dest, mode);
             }
             off += (size + 511) & !511;
         }
@@ -1041,6 +1102,10 @@ fn app_cksum(args: &[String]) -> i32 {
     0
 }
 
+#[cfg(not(unix))]
+fn app_chroot(_args: &[String]) -> i32 { eprintln!("chroot: not supported on this OS"); 1 }
+
+#[cfg(unix)]
 fn app_chroot(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') { i += 1 }
@@ -1051,9 +1116,18 @@ fn app_chroot(args: &[String]) -> i32 {
     match crate::os::fork_exec(&cmd) { Ok(c) => c, Err(e) => { eprintln!("chroot: exec {}: {}", cmd[0], e); 127 } }
 }
 
+#[cfg(unix)]
 fn app_kill(args: &[String]) -> i32 {
     let pids: Vec<i32> = args.iter().filter_map(|a| a.parse().ok()).collect();
     for p in pids { unsafe { libc::kill(p, libc::SIGTERM); } }
+    0
+}
+#[cfg(not(unix))]
+fn app_kill(args: &[String]) -> i32 {
+    let pids: Vec<i32> = args.iter().filter_map(|a| a.parse().ok()).collect();
+    for p in pids {
+        let _ = std::process::Command::new("taskkill.exe").args(["/F", "/PID", &p.to_string()]).status();
+    }
     0
 }
 
@@ -1093,6 +1167,10 @@ fn app_date(_args: &[String]) -> i32 {
     0
 }
 
+#[cfg(not(unix))]
+fn app_mknod(_args: &[String]) -> i32 { eprintln!("mknod: not supported on this OS"); 1 }
+
+#[cfg(unix)]
 fn app_mknod(args: &[String]) -> i32 {
     // mknod PATH c|b MAJOR MINOR
     let rest: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();

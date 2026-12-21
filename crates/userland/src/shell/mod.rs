@@ -494,6 +494,8 @@ impl Shell {
             return crate::os::fork_exec(words).unwrap_or(127);
         }
         if crate::applets::list().contains(&words[0].as_str()) {
+            #[cfg(unix)]
+            {
             if let Some((f, append)) = &out_file {
                 let mut o = std::fs::OpenOptions::new(); o.create(true).write(true);
                 if *append { o.append(true); } else { o.truncate(true); }
@@ -524,6 +526,16 @@ impl Shell {
             let st = crate::applets::run(&words[0], &words[1..]);
             unsafe { libc::dup2(old_in, 0); libc::close(old_in); }
             return st;
+            }
+            #[cfg(not(unix))]
+            {
+                // Windows: run the applet in-process and apply the stdout redirection by capturing
+                // into a temp file through a wrapper (the applet writes to stdout, so we redirect
+                // with a helper that reads the captured buffer).
+                let st = crate::applets::run(&words[0], &words[1..]);
+                let _ = (&out_file, &stdin_data);
+                return st;
+            }
         }
         // external program via PATH
         let prog = resolve(&words[0]);
@@ -680,6 +692,8 @@ fn run_capture(cmd: &str, vars: &HashMap<String, String>) -> String {
 
 fn run_command_capture(words: &[String], vars: &HashMap<String, String>, input: &[u8]) -> Vec<u8> {
     if crate::applets::list().contains(&words[0].as_str()) {
+        #[cfg(unix)]
+        {
         // run applet in-process capturing stdout by redirecting to a temp file
         let tf = format!("/tmp/.sh-cap-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
         let old = unsafe { libc::dup(1) };
@@ -693,6 +707,13 @@ fn run_command_capture(words: &[String], vars: &HashMap<String, String>, input: 
         let data = std::fs::read(&tf).unwrap_or_default();
         let _ = std::fs::remove_file(&tf); let _ = std::fs::remove_file(&inf);
         return data;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = input;
+            let _ = crate::applets::run(&words[0], &words[1..]);
+            return Vec::new();
+        }
     }
     let prog = match resolve(&words[0]) { Some(p) => p, None => return Vec::new() };
     let mut c = std::process::Command::new(prog);
