@@ -1101,10 +1101,21 @@ pub fn run_starter() -> i32 {
         // then start the agent and stay alive (we are a launchd daemon, not a PID 1).
         let mut ip: Option<String> = None;
         let reachable = || std::net::TcpStream::connect_timeout(&"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok();
-        // configd normally DHCPs en0 (PureDarwin / installed macOS). In macOS Recovery (rc.cdrom.sh
-        // runs before configd), fall back to the static slirp address with ifconfig/route.
+        // Pick the first real ethernet interface (PureDarwin/installed macOS: en0; Recovery with a
+        // virtio-net-pci model may enumerate differently).
+        let iface = std::process::Command::new("/sbin/ifconfig").arg("-l").output().ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout).split_whitespace()
+                    .find(|t| *t != "lo0" && !t.starts_with("gif") && !t.starts_with("stf")
+                        && !t.starts_with("utun") && !t.starts_with("awdl") && !t.starts_with("llw")
+                        && !t.starts_with("bridge") && !t.starts_with("anpi") && !t.starts_with("p2p"))
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "en0".to_string());
+        // configd normally DHCPs the interface (PureDarwin / installed macOS). In macOS Recovery
+        // (rc.cdrom.sh / recoveryosd runs before configd), fall back to the static slirp address.
         for i in 0..150 {
-            if let Ok(out) = std::process::Command::new("/usr/sbin/ipconfig").args(["getifaddr", "en0"]).output() {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/ipconfig").args(["getifaddr", &iface]).output() {
                 let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !s.is_empty() && out.status.success() {
                     ip = Some(s);
@@ -1113,7 +1124,7 @@ pub fn run_starter() -> i32 {
             }
             if i == 20 && ip.is_none() {
                 let _ = std::process::Command::new("/sbin/ifconfig")
-                    .args(["en0", "inet", "10.0.2.15", "netmask", "255.255.255.0", "up"]).status();
+                    .args([&iface, "inet", "10.0.2.15", "netmask", "255.255.255.0", "up"]).status();
                 let _ = std::process::Command::new("/sbin/route").args(["add", "default", "10.0.2.2"]).status();
                 let _ = std::fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n");
                 ip = Some("10.0.2.15".into());
