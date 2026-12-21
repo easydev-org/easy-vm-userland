@@ -569,9 +569,9 @@ unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
 fn start_agent() {
     // On writable roots (RedoxFS/BFS) the pid file from a previous boot persists; a stale pid
     // must not suppress starting the agent. Other OSes keep the guard (single-boot scratch roots).
-    #[cfg(not(any(target_os = "redox", target_os = "haiku")))]
+    #[cfg(not(any(target_os = "redox", target_os = "haiku", target_os = "hurd")))]
     if exists("/var/run/fileos-agent.pid") { return }
-    #[cfg(any(target_os = "redox", target_os = "haiku"))]
+    #[cfg(any(target_os = "redox", target_os = "haiku", target_os = "hurd"))]
     {
         let _ = std::fs::remove_file("/var/run/fileos-agent.pid");
     }
@@ -588,7 +588,7 @@ fn start_agent() {
             // /dev/null when it exists, else inherit (console).
             // Redox has no /dev/null before the null scheme is mounted; and keeping the agent's
             // stderr on the console makes connection retries visible in bring-up logs.
-            if exists("/dev/null") && !cfg!(target_os = "redox") {
+            if exists("/dev/null") && !cfg!(any(target_os = "redox", target_os = "hurd")) {
                 cmd.stdin(std::process::Stdio::null());
                 cmd.stdout(std::process::Stdio::null());
                 cmd.stderr(std::process::Stdio::null());
@@ -1009,6 +1009,19 @@ pub fn run_starter() -> i32 {
     let ip = crate::dhcp::run(use_fallback);
     #[cfg(target_os = "redox")]
     let ip = ip.or_else(crate::dhcp::redox_wait_lease);
+    #[cfg(target_os = "hurd")]
+    let ip = {
+        // On Hurd pfinet is started by runsystem; wait until 10.0.2.2 is routable (or 20s).
+        if ip.is_none() {
+            let mut ok = false;
+            for _ in 0..200 {
+                if std::net::TcpStream::connect_timeout(
+                    &"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(300)).is_ok() { ok = true; break }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if ok { Some("10.0.2.15".to_string()) } else { None }
+        } else { ip }
+    };
     log(&format!("starter: network ip={:?}", ip));
     start_agent();
     0
