@@ -36,6 +36,9 @@ fn real_main() -> i32 {
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
 
     let code = match argv0.as_str() {
+        // Haiku: the kernel starts /boot/system/servers/launch_daemon as the first userland
+        // process. Our replacement is the self-written userland: bring up the network + agent.
+        "launch_daemon" => fileos_userland::init::run_starter(),
         "sh" | "ash" | "bash" => fileos_userland::shell::shell_main(&rest),
         _ if argv0 == "userland" || argv0 == "fileos-userland" || argv0.starts_with("userland-") || argv0 == "fileos-init" || argv0 == "userland_host" => {
             if rest.first().map(|s| s == "shell" || s == "sh").unwrap_or(false) {

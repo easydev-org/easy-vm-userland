@@ -644,6 +644,163 @@ pub fn redox_wait_lease() -> Option<String> {
     std::fs::read_to_string("/etc/net/ip").ok().map(|s| s.trim().to_string())
 }
 
+/// Haiku: list /dev/net/<driver>/<instance> device nodes. The kernel network stack creates
+/// these when the driver attaches; the interface is created by adding an address to the device
+/// name (that is also what net_server/ifconfig do).
+#[cfg(target_os = "haiku")]
+pub fn haiku_net_devices() -> Vec<String> {
+    let mut out = Vec::new();
+    let rd = match std::fs::read_dir("/dev/net") {
+        Ok(rd) => rd,
+        Err(_) => return out,
+    };
+    for drv in rd.flatten() {
+        let p = drv.path();
+        if let Ok(sub) = std::fs::read_dir(&p) {
+            for e in sub.flatten() {
+                if let Some(name) = e.file_name().to_str() {
+                    if name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                        out.push(format!("/dev/net/{}/{}", drv.file_name().to_string_lossy(), name));
+                    }
+                }
+            }
+        } else if p.is_file() || std::fs::symlink_metadata(&p).is_ok() {
+            // a flat device node (/dev/net/ipro1000)
+            out.push(p.to_string_lossy().to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Haiku: configure a kernel net_device as an IPv4 interface + default route via ioctls.
+/// Returns 0 on success, or the negative errno from the first failing ioctl.
+#[cfg(target_os = "haiku")]
+pub fn haiku_iface_config(name: &str, ip: [u8; 4], mask: [u8; 4],
+                          gw: Option<[u8; 4]>) -> i32 {
+    unsafe { haiku_iface_config_unsafe(name, ip, mask, gw) }
+}
+
+/// Fill the first 32 bytes of a Haiku sockaddr_storage with a sockaddr_in:
+/// struct sockaddr_in { uint8 sin_len; uint8 sin_family; uint16 sin_port; in_addr sin_addr; int8 sin_zero[24]; }
+#[cfg(target_os = "haiku")]
+fn haiku_sockaddr_in(addr: [u8; 4]) -> [u8; 128] {
+    let mut sa = [0u8; 128];
+    sa[0] = 32;      // ss_len (sizeof sockaddr_in is 32 on Haiku)
+    sa[1] = 1;       // AF_INET
+    sa[2..4].copy_from_slice(&0u16.to_ne_bytes());
+    sa[4..8].copy_from_slice(&addr);
+    sa
+}
+
+#[cfg(target_os = "haiku")]
+unsafe fn haiku_iface_config_unsafe(name: &str, ip: [u8; 4], mask: [u8; 4],
+                                    gw: Option<[u8; 4]>) -> i32 {
+    // From headers/posix/net/if.h + sys/sockio.h. Sizes:
+    //   sockaddr_in 32, sockaddr_storage 128, ifreq 88, ifaliasreq 432,
+    //   route_entry 40 (4 pointers + flags + mtu).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IfAliasReq {
+        name: [u8; 32],
+        index: i32,
+        _pad_index: i32,
+        addr: [u8; 128],
+        broadaddr: [u8; 128],
+        mask: [u8; 128],
+        flags: u32,
+        _pad_tail: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RouteEntry {
+        destination: *const u8,
+        mask: *const u8,
+        gateway: *const u8,
+        source: *const u8,
+        flags: u32,
+        mtu: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IfReqRoute {
+        name: [u8; 32],
+        route: RouteEntry,
+        _pad: [u8; 16],
+    }
+    const _: () = assert!(std::mem::size_of::<IfAliasReq>() == 432);
+    const _: () = assert!(std::mem::size_of::<IfReqRoute>() == 88);
+    const SIOCAIFADDR: u64 = 8919;
+    const SIOCSIFFLAGS: u64 = 8906;
+    const SIOCADDRT: u64 = 8900;
+    const IFF_UP: u32 = 0x0001;
+    const RTF_UP: u32 = 0x1;
+    const RTF_GATEWAY: u32 = 0x2;
+    const RTF_DEFAULT: u32 = 0x80;
+    const RTF_STATIC: u32 = 0x800;
+
+    let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+    let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+    if fd < 0 { return -errno(); }
+    let mut nb = [0u8; 32];
+    for (i, b) in name.as_bytes().iter().take(31).enumerate() { nb[i] = *b; }
+
+    // SIOCAIFADDR: creates the Interface for the net_device if needed and adds the address.
+    let mut req = IfAliasReq {
+        name: nb, index: 0, _pad_index: 0,
+        addr: haiku_sockaddr_in(ip),
+        broadaddr: [0u8; 128],
+        mask: haiku_sockaddr_in(mask),
+        flags: 0, _pad_tail: 0,
+    };
+    if libc::ioctl(fd, SIOCAIFADDR as libc::c_ulong, &mut req as *mut IfAliasReq,
+                   std::mem::size_of::<IfAliasReq>() as libc::c_ulong) < 0 {
+        let e = -errno(); libc::close(fd); return e;
+    }
+    // SIOCSIFFLAGS: ifr_name[32] followed by int ifr_flags at offset 32.
+    let mut upraw = [0u8; 88];
+    upraw[..32].copy_from_slice(&nb);
+    upraw[32..36].copy_from_slice(&IFF_UP.to_ne_bytes());
+    if libc::ioctl(fd, SIOCSIFFLAGS as libc::c_ulong, upraw.as_mut_ptr(),
+                   std::mem::size_of::<[u8; 88]>() as libc::c_ulong) < 0 {
+        let e = -errno(); libc::close(fd); return e;
+    }
+    if let Some(g) = gw {
+        let sg = haiku_sockaddr_in(g);
+        let mut r = IfReqRoute {
+            name: nb,
+            route: RouteEntry {
+                destination: std::ptr::null(), mask: std::ptr::null(),
+                gateway: sg.as_ptr(), source: std::ptr::null(),
+                flags: RTF_UP | RTF_GATEWAY | RTF_DEFAULT | RTF_STATIC, mtu: 0,
+            },
+            _pad: [0u8; 16],
+        };
+        if libc::ioctl(fd, SIOCADDRT as libc::c_ulong, &mut r as *mut IfReqRoute,
+                       std::mem::size_of::<IfReqRoute>() as libc::c_ulong) < 0 {
+            let e = -errno(); libc::close(fd); return e;
+        }
+    }
+    libc::close(fd);
+    0
+}
+
+/// Haiku: wait for a net_device to appear under /dev/net (devfs scans the driver dir on the
+/// first lookup, which loads drivers/dev/net + drivers/bin/<nic>), then plumb the first one
+/// with the slirp static address 10.0.2.15/24 + gateway 10.0.2.2.
+#[cfg(target_os = "haiku")]
+pub fn haiku_up() -> io::Result<()> {
+    let Some(dev) = haiku_net_devices().into_iter().next() else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "haiku: no /dev/net device yet"));
+    };
+    let rc = haiku_iface_config(&dev, [10, 0, 2, 15], [255, 255, 255, 0], Some([10, 0, 2, 2]));
+    if rc != 0 {
+        return Err(io::Error::new(io::ErrorKind::Other,
+            format!("haiku network setup on {} failed (ioctl errno {})", dev, -rc)));
+    }
+    Ok(())
+}
+
 pub fn native_setup(iface: &str) -> io::Result<()> { native_dhcp(iface) }
 
 fn native_dhcp(iface: &str) -> io::Result<()> {
@@ -673,19 +830,8 @@ fn native_dhcp(iface: &str) -> io::Result<()> {
     }
     #[cfg(target_os = "haiku")]
     {
-        // Haiku: ifconfig is in /boot/system/bin (usually on PATH); fall back to the slirp
-        // static address if DHCP fails. Haiku's net_server reads /boot/system/settings/network.
-        for c in [vec!["/boot/system/bin/ifconfig", iface, "up"],
-                  vec!["ifconfig", iface, "up"]] {
-            if let Ok(out) = std::process::Command::new(c[0]).args(&c[1..]).status() {
-                if out.success() { break }
-            }
-        }
-        let _ = std::process::Command::new("/boot/system/bin/ifconfig")
-            .args([iface, "inet", "10.0.2.15", "netmask", "255.255.255.0"]).status();
-        let _ = std::process::Command::new("/boot/system/bin/route")
-            .args(["add", "default", "10.0.2.2"]).status();
-        return Ok(());
+        let _ = iface;
+        return haiku_up();
     }
     #[cfg(target_os = "hurd")]
     {
@@ -718,7 +864,15 @@ fn native_dhcp(iface: &str) -> io::Result<()> {
 
 /// Acquire a lease: try our own client, then optionally the native fallback.
 pub fn acquire(use_native_fallback: bool) -> Option<(String, Lease)> {
-    let iface = detect_iface()?;
+    let iface = match detect_iface() { Some(i) => i, None => {
+        // Haiku: no net_server on the minimal disk and no interface exists yet, so our
+        // DHCP client cannot run; run_starter() configures the first /dev/net device via
+        // ioctls (haiku_up()).
+        #[cfg(target_os = "haiku")]
+        { eprintln!("dhcp: haiku: no interface yet (setup via ioctl in starter)"); return None; }
+        #[cfg(not(target_os = "haiku"))]
+        { return None; }
+    } };
     let mac = mac_of(&iface).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
     #[cfg(target_os = "linux")]
     let r = linux_exchange(&iface, &mac);

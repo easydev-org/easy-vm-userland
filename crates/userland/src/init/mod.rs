@@ -35,6 +35,9 @@ pub fn open_console(flags: libc::c_int) -> libc::c_int {
 pub fn log(msg: &str) {
     // PID 1 starts with no open stdio; write directly with libc::write and never panic on a
     // closed fd (Rust's eprint!/println! panic on write errors).
+    #[cfg(target_os = "haiku")]
+    let line = format!("fileos-init: {}\r\n", msg);
+    #[cfg(not(target_os = "haiku"))]
     let line = format!("fileos-init: {}\n", msg);
     let bytes = line.as_bytes();
     unsafe {
@@ -578,6 +581,7 @@ fn start_agent() {
     let candidates = [
         "/usr/local/bin/easy-hypervisor-agent",
         "/opt/easyfsmod/bin/easy-hypervisor-agent",
+        "/boot/system/bin/easy-hypervisor-agent",
     ];
     for c in candidates {
         if exists(c) {
@@ -593,6 +597,7 @@ fn start_agent() {
                 cmd.stdout(std::process::Stdio::null());
                 cmd.stderr(std::process::Stdio::null());
             }
+
             let spawned: Result<u32, std::io::Error> = match cmd.spawn() {
                 Ok(child) => Ok(child.id()),
                 Err(e) => {
@@ -702,9 +707,7 @@ pub fn run_pid1() -> i32 {
     #[cfg(any(target_os = "haiku", target_os = "hurd"))]
     if ip.is_none() {
         // Static slirp default; the agent dials 10.0.2.2:47590.
-        let iface = crate::dhcp::detect_iface().unwrap_or_else(|| {
-            if cfg!(target_os = "haiku") { "eth0".to_string() } else { "eth0".to_string() }
-        });
+        let iface = crate::dhcp::detect_iface().unwrap_or_else(|| "eth0".to_string());
         if let Err(e) = crate::dhcp::native_setup(&iface) {
             log(&format!("native network setup on {} failed: {}", iface, e));
         }
@@ -1009,6 +1012,18 @@ pub fn run_starter() -> i32 {
     let ip = crate::dhcp::run(use_fallback);
     #[cfg(target_os = "redox")]
     let ip = ip.or_else(crate::dhcp::redox_wait_lease);
+    #[cfg(target_os = "haiku")]
+    let ip = {
+        // Haiku: no net_server on the minimal scratch disk; configure the first /dev/net
+        // device via ioctls and wait until the slirp gateway is reachable.
+        if ip.is_none() {
+            match crate::dhcp::haiku_up() {
+                Ok(()) => log("haiku network up"),
+                Err(e) => log(&format!("haiku network setup failed: {}", e)),
+            }
+        }
+        ip
+    };
     #[cfg(target_os = "hurd")]
     let ip = {
         // On Hurd pfinet is started by runsystem; wait until 10.0.2.2 is routable (or 20s).
@@ -1024,6 +1039,16 @@ pub fn run_starter() -> i32 {
     };
     log(&format!("starter: network ip={:?}", ip));
     start_agent();
+    #[cfg(target_os = "haiku")]
+    {
+        // Haiku's launch_daemon is PID 1: keep it alive (reap + periodically flush the BFS
+        // write cache so init/agent logs land on disk).
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            crate::os::sync_all();
+            unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG); }
+        }
+    }
     0
 }
 
