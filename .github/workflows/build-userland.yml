@@ -185,3 +185,36 @@ jobs:
         with:
           name: userland-illumos-amd64
           path: userland-illumos-amd64
+
+  redox:
+    name: Redox (cross from ubuntu, relibc static sysroot)
+    runs-on: ubuntu-26.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-redox
+      - name: Fetch Redox static sysroot from the support bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p work/support
+          gh release download scratch-support-v1 -R easydev-org/easy-vm-filemod -D work/support --clobber -p 'redox-support.tar.zst'
+          zstd -dc work/support/redox-support.tar.zst | tar xf - -C work/support
+          rm -f work/support/redox-support.tar.zst
+          ls -la work/support/redoxlibs
+      - name: Build (x86_64-unknown-redox)
+        run: |
+          set -eu
+          L="$PWD/work/support/redoxlibs"
+          RUSTFLAGS="-C linker=rust-lld -C link-arg=-static -C link-arg=-no-pie \
+            -C link-arg=$L/crt0.o -C link-arg=$L/crti.o -C link-arg=$L/crtn.o \
+            -C link-arg=-L$L" cargo build --release --target x86_64-unknown-redox
+          cp target/x86_64-unknown-redox/release/fileos-userland userland-redox-amd64
+          file userland-redox-amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-redox-amd64
+          path: userland-redox-amd64
