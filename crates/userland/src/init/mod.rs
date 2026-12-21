@@ -659,6 +659,14 @@ pub fn run_pid1() -> i32 {
             make_dev_nodes();
         }
         log(&format!("root writable overlay={}", overlay));
+        if !overlay {
+            // A default-config kernel may lack overlayfs: fall back to tmpfs on the writable
+            // paths so /root, /var and /etc still work on the read-only ISO9660 root.
+            for d in ["/root", "/var", "/etc"] {
+                let _ = std::fs::create_dir_all(d);
+                mount_try("tmpfs", d, "tmpfs");
+            }
+        }
     }
     // hostname
     let hn = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_default();
