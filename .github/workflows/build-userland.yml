@@ -285,3 +285,62 @@ jobs:
         with:
           name: userland-haiku-amd64
           path: userland-haiku-amd64
+
+  windows:
+    name: Windows (cross from ubuntu, x86_64-pc-windows-gnu)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install mingw linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Build (x86_64-pc-windows-gnu)
+        run: |
+          cargo build --release --target x86_64-pc-windows-gnu
+          cp target/x86_64-pc-windows-gnu/release/fileos-userland.exe userland-windows-amd64.exe
+          file userland-windows-amd64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-windows-amd64
+          path: userland-windows-amd64.exe
+
+  darwin:
+    name: Darwin/PureDarwin (cross from ubuntu, x86_64-apple-darwin via zig cc)
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - name: Fetch zig (linker) + libiconv stub
+        run: |
+          set -eu
+          curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          ZIG=/tmp/zig-x86_64-linux-0.17.1/zig
+          mkdir -p /tmp/macos-sdk
+          cat > /tmp/macos-sdk/libiconv.tbd <<'EOF'
+          --- !tapi-tbd
+          tbd-version:     4
+          targets:         [ x86_64-macos, arm64-macos ]
+          install-name:    '/usr/lib/libiconv.2.dylib'
+          current-version: 7.0.0
+          compatibility-version: 7.0.0
+          exports:
+            - targets:         [ x86_64-macos, arm64-macos ]
+              symbols:         [ _iconv, _iconv_open, _iconv_close, _iconvctl, _libiconv, _libiconv_open, _libiconv_close ]
+          ...
+          EOF
+          printf '#!/bin/sh\nexec %s cc -target x86_64-macos -L/tmp/macos-sdk "$@"\n' "$ZIG" > /tmp/zigcc-macos
+          chmod +x /tmp/zigcc-macos
+      - name: Build (x86_64-apple-darwin)
+        run: |
+          RUSTFLAGS="-C linker=/tmp/zigcc-macos" cargo build --release --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/fileos-userland userland-darwin-amd64
+          file userland-darwin-amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: userland-darwin-amd64
+          path: userland-darwin-amd64
