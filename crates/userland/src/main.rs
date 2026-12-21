@@ -2,7 +2,11 @@
 use std::ffi::CString;
 
 fn basename(s: &str) -> &str {
-    s.rsplit('/').next().unwrap_or(s)
+    // Windows paths use '\' and executables carry ".exe"; strip both so the same multicall
+    // dispatch works on Unix and Windows.
+    let b = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    let b = b.strip_suffix(".exe").or_else(|| b.strip_suffix(".EXE")).unwrap_or(b);
+    b
 }
 
 #[cfg(target_os = "netbsd")]

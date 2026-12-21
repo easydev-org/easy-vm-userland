@@ -326,13 +326,14 @@ fn pseudo_fs_bsd() {
     mkdir("/var/run");
 }
 
-/// Windows PE: the X: ramdisk root is writable; just create our dirs.
+/// Windows PE: the X: ramdisk root is writable (there is no C: drive unless diskpart
+/// created one); just create our dirs under X:\FileOS.
 #[cfg(target_os = "windows")]
 fn pseudo_fs_bsd() {
-    mkdir("C:\\FileOS");
-    mkdir("C:\\FileOS\\tmp");
-    mkdir("C:\\FileOS\\var");
-    mkdir("C:\\FileOS\\var\\run");
+    mkdir("X:\\FileOS");
+    mkdir("X:\\FileOS\\tmp");
+    mkdir("X:\\FileOS\\var");
+    mkdir("X:\\FileOS\\var\\run");
 }
 
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
@@ -623,7 +624,7 @@ unsafe fn raw_spawn(_prog: &str, _args: &[&str]) -> Result<u32, std::io::Error> 
 fn start_agent() {
     // On writable roots (RedoxFS/BFS) the pid file from a previous boot persists; a stale pid
     // must not suppress starting the agent. Other OSes keep the guard (single-boot scratch roots).
-    #[cfg(not(any(target_os = "redox", target_os = "haiku", target_os = "hurd")))]
+    #[cfg(not(any(target_os = "redox", target_os = "haiku", target_os = "hurd", target_os = "windows")))]
     if exists("/var/run/fileos-agent.pid") { return }
     #[cfg(any(target_os = "redox", target_os = "haiku", target_os = "hurd"))]
     {
@@ -631,9 +632,8 @@ fn start_agent() {
     }
     #[cfg(target_os = "windows")]
     let candidates = [
-        "C:\\FileOS\\easy-hypervisor-agent.exe",
         "X:\\FileOS\\easy-hypervisor-agent.exe",
-        "C:\\easy-hypervisor-agent.exe",
+        "C:\\FileOS\\easy-hypervisor-agent.exe",
     ];
     #[cfg(not(target_os = "windows"))]
     let candidates = [
@@ -1117,28 +1117,42 @@ pub fn run_starter() -> i32 {
     }
     #[cfg(target_os = "windows")]
     {
-        // Windows PE starter: configure the QEMU slirp NIC with netsh (static 10.0.2.15/24,
-        // gateway 10.0.2.2, DNS 10.0.2.3), start the agent and stay alive.
-        for args in [
-            &["interface", "set", "interface", "name=1", "source=dhcp"][..],
-        ] {
-            let _ = std::process::Command::new("netsh.exe").args(args).status();
-        }
-        // wait up to 30s for DHCP/driver binding
-        let mut ok = false;
-        for _ in 0..60 {
-            if std::net::TcpStream::connect_timeout(&"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok() { ok = true; break }
-            std::thread::sleep(Duration::from_millis(500));
+        // Windows PE starter: WinPE's startnet.cmd runs `wpeinit` (PnP drivers + DHCP) before
+        // us. Ensure the network is up (wpeutil InitializeNetwork), then if the slirp gateway
+        // is still unreachable find the ethernet interface and set the static slirp address.
+        let reachable = || std::net::TcpStream::connect_timeout(
+            &"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok();
+        let mut ok = reachable();
+        if !ok {
+            let _ = std::process::Command::new("wpeutil.exe").args(["InitializeNetwork"]).status();
+            for _ in 0..40 {
+                if reachable() { ok = true; break }
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
         if !ok {
+            // find the interface name from `netsh interface ipv4 show interfaces`
+            let ifname = std::process::Command::new("netsh.exe")
+                .args(["interface", "ipv4", "show", "interfaces"])
+                .output().ok()
+                .and_then(|o| {
+                    let txt = String::from_utf8_lossy(&o.stdout).to_string();
+                    txt.lines().skip(3).find_map(|l| {
+                        let toks: Vec<&str> = l.split_whitespace().collect();
+                        if toks.len() >= 5 { Some(toks[3..].join(" ")) } else { None }
+                    })
+                })
+                .unwrap_or_else(|| "Ethernet".to_string());
+            log(&format!("windows starter: setting static address on {}", ifname));
             let _ = std::process::Command::new("netsh.exe").args([
-                "interface", "ipv4", "set", "address", "name=1", "source=static",
-                "addr=10.0.2.15", "mask=255.255.255.0", "gateway=10.0.2.2", "gwmetric=1"]).status();
+                "interface", "ipv4", "set", "address", &format!("name={}", ifname),
+                "source=static", "addr=10.0.2.15", "mask=255.255.255.0",
+                "gateway=10.0.2.2", "gwmetric=1"]).status();
             let _ = std::process::Command::new("netsh.exe").args([
-                "interface", "ipv4", "set", "dnsservers", "name=1", "source=static",
-                "address=10.0.2.3", "register=primary"]).status();
-            for _ in 0..60 {
-                if std::net::TcpStream::connect_timeout(&"10.0.2.2:47590".parse().unwrap(), Duration::from_millis(500)).is_ok() { break }
+                "interface", "ipv4", "set", "dnsservers", &format!("name={}", ifname),
+                "source=static", "address=10.0.2.3", "register=primary"]).status();
+            for _ in 0..40 {
+                if reachable() { break }
                 std::thread::sleep(Duration::from_millis(500));
             }
         }

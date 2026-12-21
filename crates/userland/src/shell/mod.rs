@@ -477,16 +477,28 @@ impl Shell {
             "echo" | "printf" | "pwd" | "true" | "false" | ":" | "test" | "[" => true,
             _ => false,
         } {
-            let out = run_command_capture(words, &self.vars, &stdin_data);
-            emit(&out);
-            // the in-process builtin can change state (e.g. test/[ returns status); recompute status
-            let st = match words[0].as_str() {
-                "false" => 1,
-                "echo" | "printf" | "pwd" | "true" | ":" => 0,
-                "test" | "[" => if out.is_empty() { 0 } else { 0 },
-                _ => 0,
-            };
-            return st;
+            #[cfg(unix)]
+            {
+                let out = run_command_capture(words, &self.vars, &stdin_data);
+                emit(&out);
+                let st = match words[0].as_str() {
+                    "false" => 1,
+                    "echo" | "printf" | "pwd" | "true" | ":" => 0,
+                    "test" | "[" => if out.is_empty() { 0 } else { 0 },
+                    _ => 0,
+                };
+                return st;
+            }
+            #[cfg(not(unix))]
+            {
+                if crate::applets::list().contains(&words[0].as_str()) {
+                    let (st, out) = run_applet_child(words, &stdin_data);
+                    emit(&out);
+                    return st;
+                }
+                // ":" / "true" / "false" have no output
+                return match words[0].as_str() { "false" => 1, _ => 0 };
+            }
         }
         // our own applets first
         if words[0] == "chroot" {
@@ -529,11 +541,11 @@ impl Shell {
             }
             #[cfg(not(unix))]
             {
-                // Windows: run the applet in-process and apply the stdout redirection by capturing
-                // into a temp file through a wrapper (the applet writes to stdout, so we redirect
-                // with a helper that reads the captured buffer).
-                let st = crate::applets::run(&words[0], &words[1..]);
-                let _ = (&out_file, &stdin_data);
+                // Windows: run the applet as a child of this same multicall binary so stdout/stdin
+                // can be captured and redirected like any external program.
+                let (st, out) = run_applet_child(words, &stdin_data);
+                if let Some(e) = &err_file { let _ = e; }
+                emit(&out);
                 return st;
             }
         }
@@ -656,10 +668,28 @@ fn is_assignment(w: &str) -> bool {
     } else { false }
 }
 
+
+/// Windows (non-unix): run one of our own applets as a child process of this same multicall
+/// binary, capturing stdout. This gives real redirection / pipelines without fd tricks.
+#[cfg(not(unix))]
+fn run_applet_child(words: &[String], stdin_data: &[u8]) -> (i32, Vec<u8>) {
+    use std::io::Write as _;
+    let exe = match std::env::current_exe() { Ok(p) => p, Err(_) => return (127, Vec::new()) };
+    let mut c = std::process::Command::new(&exe);
+    c.args(words);
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let mut child = match c.spawn() { Ok(c) => c, Err(e) => { eprintln!("sh: {}: {}", words[0], e); return (127, Vec::new()) } };
+    if let Some(mut si) = child.stdin.take() { let _ = si.write_all(stdin_data); }
+    let mut outv = Vec::new();
+    if let Some(mut so) = child.stdout.take() { let _ = so.read_to_end(&mut outv); }
+    let st = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+    (st, outv)
+}
+
 fn write_temp(data: &[u8]) -> String {
-    let p = format!("/tmp/.sh-in-{}", std::process::id());
+    let p = std::env::temp_dir().join(format!(".sh-in-{}", std::process::id()));
     let _ = std::fs::write(&p, data);
-    p
+    p.to_string_lossy().to_string()
 }
 
 fn resolve(name: &str) -> Option<String> {
@@ -710,9 +740,8 @@ fn run_command_capture(words: &[String], vars: &HashMap<String, String>, input: 
         }
         #[cfg(not(unix))]
         {
-            let _ = input;
-            let _ = crate::applets::run(&words[0], &words[1..]);
-            return Vec::new();
+            let (_, out) = run_applet_child(words, input);
+            return out;
         }
     }
     let prog = match resolve(&words[0]) { Some(p) => p, None => return Vec::new() };
