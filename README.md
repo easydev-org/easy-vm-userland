@@ -1,7 +1,32 @@
 # easy-vm-userland
 
-Self-written minimal userland for the **7 FileOS appliance OSes** (Linux, NetBSD, OpenBSD,
-FreeBSD, DragonFly, illumos, Solaris): one Rust codebase, 7 targets, each linking the OS's own libc.
+Self-written minimal userland for the FileOS appliance OSes (Linux, NetBSD, OpenBSD,
+FreeBSD, DragonFly, illumos, Solaris, Redox, Haiku, GNU/Hurd, Darwin/PureDarwin + Intel macOS
+Recovery, and Windows PE): one Rust codebase, 11 targets, each linking the OS's own libc.
+
+| target | used for |
+|---|---|
+| `x86_64-unknown-linux-musl` | FileOS Linux (static) |
+| `x86_64-unknown-netbsd/openbsd/freebsd/dragonfly` | BSD FileOS |
+| `x86_64-unknown-illumos`, `x86_64-pc-solaris` | illumos / Solaris FileOS |
+| `x86_64-unknown-redox` | Redox (static relibc sysroot) |
+| `x86_64-unknown-haiku` | Haiku (`-Zbuild-std` + Haiku runtime sysroot) |
+| `x86_64-unknown-hurd-gnu` | GNU/Hurd (`-Zbuild-std` + Hurd glibc sysroot) |
+| `x86_64-apple-darwin` | PureDarwin FileOS disk and Intel macOS Recovery (zig cc linker + libiconv stub) |
+| `x86_64-pc-windows-gnu` | Windows PE (mingw linker) |
+
+Per-OS notes:
+- **Darwin** (`target_os = "macos"`): `init --starter` is a launchd LaunchDaemon on PureDarwin
+  (waits for configd's DHCP on the first real ethernet interface, starts the agent, stays
+  alive) and the recoveryosd replacement script on Intel macOS Recovery (falls back to the
+  static slirp address 10.0.2.15 via `ifconfig`/`route` when configd is not running). The
+  multicall `os` applet prints `darwin`. `detect_iface` skips `gif/stf/utun/awdl/bridge/anpi`.
+- **Windows** (`target_os = "windows"`): `argv[0]` strips `\` and `.exe`; mini-sh runs applets
+  as children of the same multicall executable so pipes/redirections work with Windows paths;
+  `init --starter` runs `wpeutil InitializeNetwork`, waits for the slirp gateway, configures
+  10.0.2.15/24 static via `netsh` if needed, starts `easy-hypervisor-agent.exe` from
+  `X:\FileOS`, and stays alive. Unix-only applets (`chown`, `chroot`, `mknod`, `kill`, `id`,
+  `whoami`, `uname`, `df`) have Windows implementations or no-ops. `OS_NAME = "windows"`.
 
 It replaces busybox + coreutils + sh + the DHCP client with our own implementation:
 
@@ -17,11 +42,12 @@ It replaces busybox + coreutils + sh + the DHCP client with our own implementati
 `installboot`, `mdconfig`/`vndconfig`/`vnconfig`, BSD/Solaris `mount*` helpers, and
 `easy-hypervisor-agent` (the separate Rust agent repo).
 
-## Build (7 OS, GitHub Actions)
+## Build (GitHub Actions)
 
 `.github/workflows/build-userland.yml` mirrors `easydev-org/easy-hypervisor-agent`'s matrix:
-Linux is cross-compiled static musl on Ubuntu; FreeBSD/NetBSD/OpenBSD/DragonFly/Solaris/illumos are
-built inside their own QEMU VMs (vmactions). Each job produces `userland-<os>-amd64`.
+Linux (musl), Redox, Hurd, Haiku, Windows (mingw) and Darwin (zig cc) are cross-compiled on
+Ubuntu; FreeBSD/NetBSD/OpenBSD/DragonFly/Solaris/illumos are built inside their own QEMU VMs
+(vmactions). Each job produces `userland-<os>-amd64` (`.exe` for Windows).
 
 Local (Linux):
 ```sh
