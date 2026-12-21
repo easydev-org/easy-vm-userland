@@ -263,7 +263,7 @@ pub unsafe fn reboot(how: libc::c_int) -> i32 {
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 { libc::sethostname(name, len) }
 #[cfg(any(target_os = "haiku", target_os = "hurd"))]
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
-    libc::sethostname(name, len as libc::c_int)
+    libc::sethostname(name, len)
 }
 #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "freebsd", target_os = "dragonfly", target_os = "illumos", target_os = "solaris"))]
 pub unsafe fn sethostname(name: *const libc::c_char, len: usize) -> i32 {
