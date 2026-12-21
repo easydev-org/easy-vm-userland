@@ -567,7 +567,14 @@ unsafe fn raw_spawn(prog: &str, args: &[&str]) -> Result<u32, std::io::Error> {
 }
 
 fn start_agent() {
+    // On writable roots (RedoxFS/BFS) the pid file from a previous boot persists; a stale pid
+    // must not suppress starting the agent. Other OSes keep the guard (single-boot scratch roots).
+    #[cfg(not(any(target_os = "redox", target_os = "haiku")))]
     if exists("/var/run/fileos-agent.pid") { return }
+    #[cfg(any(target_os = "redox", target_os = "haiku"))]
+    {
+        let _ = std::fs::remove_file("/var/run/fileos-agent.pid");
+    }
     let candidates = [
         "/usr/local/bin/easy-hypervisor-agent",
         "/opt/easyfsmod/bin/easy-hypervisor-agent",
@@ -690,28 +697,7 @@ pub fn run_pid1() -> i32 {
         // Redox netstack uses /etc/net (static slirp defaults written by the builder); dhcpd
         // updates /scheme/netcfg/ifaces/<if>/addr/list once it has a lease. Wait for that
         // (max 30s) before starting the agent, else the first connect races the DHCP exchange.
-        let mut addr = None;
-        for _ in 0..300 {
-            if let Ok(rd) = std::fs::read_dir("/scheme/netcfg/ifaces") {
-                for e in rd.flatten() {
-                    let p = e.path().join("addr/list");
-                    if let Ok(t) = std::fs::read_to_string(&p) {
-                        let first = t.lines().next().unwrap_or("").split('/').next().unwrap_or("").trim().to_string();
-                        if !first.is_empty() && first != "0.0.0.0" {
-                            addr = Some(first);
-                            break;
-                        }
-                    }
-                }
-            }
-            if addr.is_some() { break }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if addr.is_none() {
-            let ipf = std::fs::read_to_string("/etc/net/ip").ok().map(|s| s.trim().to_string());
-            addr = ipf;
-        }
-        ip = addr;
+        ip = crate::dhcp::redox_wait_lease();
     }
     #[cfg(any(target_os = "haiku", target_os = "hurd"))]
     if ip.is_none() {
@@ -1021,6 +1007,8 @@ pub fn run_starter() -> i32 {
     if !hn.is_empty() { let _ = crate::os::sethostname(&hn); }
     let use_fallback = std::env::var("FILEOS_DHCP_NO_NATIVE").ok().as_deref() != Some("1");
     let ip = crate::dhcp::run(use_fallback);
+    #[cfg(target_os = "redox")]
+    let ip = ip.or_else(crate::dhcp::redox_wait_lease);
     log(&format!("starter: network ip={:?}", ip));
     start_agent();
     0

@@ -615,18 +615,33 @@ fn solaris_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
 /// defaults) and let the agent dial 10.0.2.2 directly.
 #[cfg(target_os = "redox")]
 fn redox_exchange(iface: &str, mac: &[u8; 6]) -> io::Result<Lease> {
+    // Redox's own dhcpd (started from init.d) does the real DHCP exchange over the netstack
+    // scheme and writes the lease to /scheme/netcfg. We do not fake a lease from /etc/net:
+    // init waits for the netcfg lease before starting the agent.
     let _ = (iface, mac);
-    let ip = std::fs::read_to_string("/etc/net/ip").ok()
-        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
-        .unwrap_or(Ipv4Addr::new(10, 0, 2, 15));
-    let router = std::fs::read_to_string("/etc/net/ip_router").ok()
-        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok());
-    let mask = std::fs::read_to_string("/etc/net/ip_subnet").ok()
-        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
-        .unwrap_or(Ipv4Addr::new(255, 255, 255, 0));
-    let dns = std::fs::read_to_string("/etc/net/dns").ok()
-        .and_then(|s| s.trim().parse::<Ipv4Addr>().ok()).into_iter().collect();
-    Ok(Lease { ip, mask, router, dns, server: router.unwrap_or(Ipv4Addr::new(10, 0, 2, 2)), lease_secs: 86400 })
+    Err(io::Error::new(io::ErrorKind::Unsupported, "redox DHCP: netcfg lease written by dhcpd"))
+}
+
+/// Redox: wait (up to ~30 s) for redox's own dhcpd to publish a lease in /scheme/netcfg, then
+/// return the address. Our init runs as a starter (init.d), so the agent must not start before
+/// the netstack has an address.
+#[cfg(target_os = "redox")]
+pub fn redox_wait_lease() -> Option<String> {
+    for _ in 0..300 {
+        if let Ok(rd) = std::fs::read_dir("/scheme/netcfg/ifaces") {
+            for e in rd.flatten() {
+                let p = e.path().join("addr/list");
+                if let Ok(t) = std::fs::read_to_string(&p) {
+                    let first = t.lines().next().unwrap_or("").split('/').next().unwrap_or("").trim().to_string();
+                    if !first.is_empty() && first != "0.0.0.0" {
+                        return Some(first);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::fs::read_to_string("/etc/net/ip").ok().map(|s| s.trim().to_string())
 }
 
 pub fn native_setup(iface: &str) -> io::Result<()> { native_dhcp(iface) }
